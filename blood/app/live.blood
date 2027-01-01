@@ -1,0 +1,201 @@
+/// Live: is everyone mining, and what is it worth?
+namespace evedashboard
+
+/// Triangles on one canvas are limited to 128: two for each step and one more pair for each run.
+fn chart(mut v: ui.View<Msg>, d: Detail, w: f32, h: f32, p: Pal) {
+    let top: f64 = 0.001
+    for q in d.line { if q.rate is .Some(r) && r > top { top = r } }
+    v.canvas("chart", ui.Size { w, h }) { mut c, _ =>
+        let grid = ui.canvas.StrokeStyle { width: 1.0, ink: p.line.with_alpha(0.7) }
+        for g in 0..4u64 { c.line(ui.canvas.Pt.new(0.0, h * g.to_f32() / 4.0 + 0.5), ui.canvas.Pt.new(w, h * g.to_f32() / 4.0 + 0.5), grid) }
+        let n = d.line.len()
+        for i in 0..n {
+            let .Some(r) = d.line[i].rate else { continue }
+            let x = d.line[i].along.to_f32() * w
+            let y = (r / top).to_f32() * h * 0.94
+            // A run begins and ends half a step beside its first and last point, at the same height.
+            let half = half_step(d.line, i) * w
+            if i == 0 || d.line[i - 1].rate is .None { slope(mut c, x - half, y, x, y, h, p) }
+            if i + 1 < n && d.line[i + 1].rate is .Some(next) {
+                slope(mut c, x, y, d.line[i + 1].along.to_f32() * w, (next / top).to_f32() * h * 0.94, h, p)
+            } else {
+                slope(mut c, x, y, if i + 1 == n { w } else { x + half }, y, h, p)
+            }
+        }
+        c.line(ui.canvas.Pt.new(0.0, h - 0.5), ui.canvas.Pt.new(w, h - 0.5), ui.canvas.StrokeStyle { width: 1.0, ink: p.line })
+    }
+}
+
+fn half_step(line: [core.RatePoint], i: u64) -> f32 {
+    if i > 0 { return ((line[i].along - line[i - 1].along) / 2.0).to_f32() }
+    if line.len() > 1 { return ((line[1].along - line[0].along) / 2.0).to_f32() }
+    0.5
+}
+
+/// One piece of the line and the shade under it. The shade gets thinner with the height only: were it to follow
+/// the line, one could see where two pieces meet.
+fn slope(mut c: ui.canvas.Ctx, xa: f32, ya: f32, xb: f32, yb: f32, h: f32, p: Pal) {
+    let a = ui.canvas.Pt.new(xa, h - ya)
+    let b = ui.canvas.Pt.new(xb, h - yb)
+    let low = p.ice.with_alpha(SHADE_LOW)
+    let at_a = p.ice.with_alpha(SHADE_LOW + SHADE_MORE * ya / h)
+    let at_b = p.ice.with_alpha(SHADE_LOW + SHADE_MORE * yb / h)
+    c.tri(a, b, ui.canvas.Pt.new(xa, h), at_a, at_b, low, 0u32)
+    c.tri(b, ui.canvas.Pt.new(xb, h), ui.canvas.Pt.new(xa, h), at_b, low, low, 0u32)
+    c.line(a, b, ui.canvas.StrokeStyle { width: 2.0, ink: p.ice, caps: ui.CAP_ROUND })
+}
+
+const SHADE_LOW: f32 = 0.01
+const SHADE_MORE: f32 = 0.13
+
+fn figure(mut v: ui.View<Msg>, p: Pal, key: str, num: str, unit: str) {
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Baseline }) { mut v =>
+        say(mut v, p, "n", num, 20.0, NUM, p.text)
+        if !unit.is_empty() { say(mut v, p, "u", unit, 12.5, ui.FACE_REGULAR, p.dim) }
+    }
+}
+
+fn whole_secs(secs: f64) -> u64 { if secs > 0.0 { secs.to_u64() } else { 0 } }
+
+/// Session state, timer, name, and the one button.
+fn session_line(s: State, mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    let d = s.live
+    let ink = if d.runs { p.good } else { p.warn }
+    v.row("session", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        dot(mut v, p, "dot", 9.0, ink)
+        say(mut v, p, "state", if d.runs { "Mining" } else { "Paused" }, 14.0, ui.FACE_SEMIBOLD, ink)
+        say(mut v, p, "time", core.clock(whole_secs(d.secs(s.eve_now()))), 20.0, NUM, p.text)
+        if !narrow { say(mut v, p, "name", d.name, 13.0, ui.FACE_REGULAR, p.dim) }
+        v.space()
+        if !d.runs && !narrow { say(mut v, p, "how", "The next ore carries on", 13.0, ui.FACE_REGULAR, p.dim) }
+        btn(mut v, p, "fresh", "Start fresh", false, .Ask(.StartFresh))
+    }
+}
+
+fn hero(d: Detail, secs: f64, mut v: ui.View<Msg>, size: f32, p: Pal) {
+    v.col("hero", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+        v.row("big", ui.Box { w: .Hug, gap: 8.0, align: .Baseline }) { mut v =>
+            say(mut v, p, "n", core.glance(core.per_hour(d.stats.worth.isk, secs)), size, NUM_BOLD, p.text)
+            say(mut v, p, "u", "ISK per hour", 14.0, ui.FACE_REGULAR, p.dim)
+        }
+        v.row("sum", ui.Box { w: .Hug, gap: 7.0, align: .Baseline }) { mut v =>
+            say(mut v, p, "n", core.glance(d.stats.worth.isk), 20.0, NUM, p.good)
+            say(mut v, p, "u", "earned this session", 13.0, ui.FACE_REGULAR, p.dim)
+        }
+    }
+}
+
+/// Why there is ore but no ISK, or empty.
+fn no_isk(s: State) -> str {
+    if s.live.stats.worth.isk > 0.0 || s.live.stats.mined.m3 <= 0.0 { return "" }
+    match s.watch.prices {
+        .Asking => "Asking for prices"
+        .Missing => no_prices(s)
+        .Fine => ""
+    }
+}
+
+/// Which source has nothing for which station.
+fn no_prices(s: State) -> str {
+    let place = "this station"
+    for st in s.stations { if st.id == s.set.station { place = st.system.clone() } }
+    if s.set.price_source == .GoonMetrics { "GoonMetrics gave no prices for $place. ESI may have them." } else { "ESI gave no prices for $place. GoonMetrics may have them." }
+}
+
+fn no_isk_line(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let words = no_isk(s)
+    if words.is_empty() { return }
+    v.row("noisk", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        say(mut v, p, "t", words, 13.0, ui.FACE_REGULAR, if s.watch.prices == .Missing { p.warn } else { p.dim })
+        if s.watch.prices == .Missing { link_btn(mut v, p, "b", "Change it", .Go(.Settings)) }
+    }
+}
+
+/// Items with their amounts and what they are worth out of `isk`. `w` is the whole width.
+fn materials(title: str, list: [core.Refined], isk: f64, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    v.col("mats", ui.Box { w: .Fixed { pt: w }, gap: 0.0 }) { mut v =>
+        v.row("head", ui.Box { h: p.px(28.0), gap: 10.0, align: .Center }) { mut v =>
+            cell(mut v, p, "a", title, .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+            cell(mut v, p, "q", "Units", p.px(88.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+            cell(mut v, p, "i", "ISK", p.px(56.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+        }
+        for i in 0..list.len() {
+            let m = list[i]
+            rule(mut v, p, "l$i")
+            v.col("m$i", ui.Box { h: p.px(40.0), gap: 5.0, justify: .Center }) { mut v =>
+                v.row("t", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    cell(mut v, p, "n", m.name, .Fill, 13.5, ui.FACE_REGULAR, p.text, false)
+                    cell(mut v, p, "q", core.commas(m.units.to_u64()), p.px(88.0), 14.0, NUM, p.dim, true)
+                    cell(mut v, p, "i", if m.isk > 0.0 { core.glance(m.isk) } else { "" }, p.px(56.0), 14.0, NUM, p.text, true)
+                }
+                meter(mut v, "b", w, 2.0, if isk > 0.0 { (m.isk / isk).to_f32() } else { 0.0 }, p.good, p.line)
+            }
+        }
+    }
+}
+
+fn chart_times(d: Detail, mut v: ui.View<Msg>, p: Pal) {
+    v.row("x", ui.Box {}) { mut v =>
+        say(mut v, p, "a", core.time_of(d.start), 11.5, NUM, p.faint)
+        v.space()
+        if d.paused >= core.MINUTE_MS { say(mut v, p, "b", "Paused ${core.dur((d.paused / 1000).to_u64())}", 11.5, ui.FACE_REGULAR, p.faint) }
+        v.space()
+        say(mut v, p, "c", core.time_of(d.stop), 11.5, NUM, p.faint)
+    }
+}
+
+/// How many columns the pilot table has room for.
+fn shown(s: State, room: f32, narrow: bool, p: Pal) -> u64 { table_plan(read_columns(s.set.columns), read_widths(s.set.widths), 0.0, room, narrow, p).cols.len() }
+
+/// The page while a session is under way.
+fn mining_page(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let d = s.live
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let side: f32 = if narrow { 16.0 } else { 24.0 }
+    let inner = w - side * 2.0
+    let secs = d.secs(s.eve_now())
+    v.scroll("live", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.xy(side, 16.0) }) { mut v =>
+        session_line(s, mut v, p, narrow)
+        if narrow {
+            hero(d, secs, mut v, 46.0, p)
+            no_isk_line(s, mut v, p)
+            chart(mut v, d, inner, 64.0, p)
+            if s.page == .Columns { columns(s, mut v, inner, shown(s, inner, true, p), p) }
+            pilot_table(s, d, mut v, p, inner, true)
+            materials(refined_title(s), d.stats.worth.refined, d.stats.worth.isk, mut v, inner, p)
+            return
+        }
+        let left: f32 = 330.0 * p.z
+        v.row("top", ui.Box { gap: 24.0, align: .End }) { mut v =>
+            v.col("nums", ui.Box { w: .Fixed { pt: left }, gap: 18.0 }) { mut v =>
+                hero(d, secs, mut v, 72.0, p)
+                no_isk_line(s, mut v, p)
+                v.row("figs", ui.Box { w: .Hug, gap: 20.0, align: .Baseline }) { mut v =>
+                    figure(mut v, p, "r", core.amount(core.per_second(d.stats.mined.m3, secs)), "m³/s")
+                    figure(mut v, p, "m", core.glance(d.stats.mined.m3), "m³")
+                    figure(mut v, p, "c", "${core.one_dec(d.stats.mined.crit_chance() * 100.0)}%", "crits")
+                }
+            }
+            let cw = inner - left - 24.0
+            v.col("graph", ui.Box { w: .Fixed { pt: cw }, gap: 6.0 }) { mut v =>
+                say(mut v, p, "t", "m³ per second", 12.0, ui.FACE_REGULAR, p.dim)
+                chart(mut v, d, cw, 150.0, p)
+                chart_times(d, mut v, p)
+            }
+        }
+        let mw: f32 = 300.0 * p.z
+        let pw = inner - mw - 32.0
+        v.row("body", ui.Box { gap: 32.0 }) { mut v =>
+            pilot_table(s, d, mut v, p, pw, false)
+            if s.page == .Columns { columns(s, mut v, mw, shown(s, pw, false, p), p) } else { materials(refined_title(s), d.stats.worth.refined, d.stats.worth.isk, mut v, mw, p) }
+        }
+    }
+}
+
+fn live(s: State, mut v: ui.View<Msg>, p: Pal) {
+    if s.store != .Open { no_store(s, mut v, p); return }
+    if s.under_way() { mining_page(s, mut v, p); return }
+    if s.watch.doing == .Waiting || (s.watch.doing == .Watching && s.watch.seen.is_empty()) { no_logs(s, mut v, p); return }
+    ready(s, mut v, p)
+}

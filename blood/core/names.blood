@@ -1,0 +1,35 @@
+/// Session names made from a template.
+namespace core
+
+/// Fills in a name template. Always English and UTC, whatever this PC is set to; a token nobody knows
+/// stays as it is.
+///
+/// `as_of` is the moment the date and time tokens stand for. `window` is the session's own span and
+/// defaults to `as_of`. `{{$OVERNIGHT}}` is empty for a session that ends on the day it started, and
+/// brings its own space and brackets otherwise.
+pub fn expand_name(template: str, pilots: [str], as_of: i64, window: Option<Span>) -> str {
+    let w = window ?? Span { start: as_of, stop: as_of }
+    let overnight = if day_number(w.stop) > day_number(w.start) { " (ends ${civil(w.stop, "%e%b").trim()})" } else { "" }
+    template
+        .replace("{{$$DATETIME}}", civil(as_of, "%F %H:%M"))
+        .replace("{{$$DATE}}", civil(as_of, "%F"))
+        .replace("{{$$TIME}}", civil(as_of, "%H:%M"))
+        .replace("{{$$STARTDATE}}", civil(w.start, "%e%b").trim())
+        .replace("{{$$ENDDATE}}", civil(w.stop, "%e%b").trim())
+        .replace("{{$$YYYY}}", civil(w.start, "%Y"))
+        .replace("{{$$DOW}}", civil(w.start, "%a"))
+        .replace("{{$$OVERNIGHT}}", overnight)
+        .replace("{{$$CHARS}}", std.text.join([p.clone() for p in pilots], ", "))
+}
+
+fn civil(ms: i64, fmt: str) -> str {
+    let date = std.time.civil_from_days(day_number(ms))
+    let t = ms_of_day(ms).to_u64()
+    let time = std.time.TimeOfDay {
+        hour: std.time.Hour((t / 3_600_000).to_u8())
+        minute: std.time.Minute((t / 60_000 % 60).to_u8())
+        second: std.time.Second((t / 1000 % 60).to_u8())
+        nano: std.time.Nano(0)
+    }
+    std.time.format_civil(std.time.DateTime { date, time }, fmt)
+}

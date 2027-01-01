@@ -1,0 +1,144 @@
+/// When the engine asks for prices, and what it does with the answers.
+namespace evedashboard
+
+/// Asks for every price of the session under way, whatever is known already.
+fn Engine.ask_all(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db } fails { sql.Error } {
+    let .Some(id) = e.rec[0].session.clone() else { return }
+    let types = e.asked.all(id, e.game.material_ids(), now)
+    e.watch.prices = .Asking
+    e.send_ask(.Session { id, all: true }, move types, now, asks)?
+}
+
+/// Asks for the prices the session under way still lacks.
+fn Engine.ask_gaps(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db } fails { sql.Error } {
+    e.gaps_at = now + GAPS_EVERY_MS
+    let .Some(id) = e.rec[0].session.clone() else { return }
+    let types = e.asked.gaps(id, e.game.material_ids(), e.settings.price_mode, now)?
+    if !types.is_empty() { e.send_ask(.Session { id, all: false }, move types, now, asks)? }
+}
+
+fn Engine.send_ask(mut e: Engine, move whom: For, move types: Vec<i64>, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db } fails { sql.Error } {
+    e.gaps_at = now + GAPS_EVERY_MS
+    let _ = asks.send(Ask { whom: move whom, source: e.settings.price_source, place: e.place()?, types: move types })
+}
+
+fn Engine.place(e: Engine) -> market.Place needs { sql.Db } fails { sql.Error } {
+    let s = store.station_of(e.settings.station)?
+    market.Place { station: e.settings.station, region_id: if s is .Some(x) { x.region_id } else { .None } }
+}
+
+@derive(sql.Row)
+struct Span { start: Option<str>, stop: Option<str> }
+
+/// Notes that these sessions, which are over, wait for prices. Not even a start in between forgets that.
+fn Engine.want_prices(ids: [str]) needs { sql.Db } fails { sql.Error } {
+    if ids.is_empty() { return }
+    let list = wanted()?
+    for id in ids { if !list.contains(id) { list.push(id.clone()) } }
+    store.write_setting(WANTED, std.text.join(list, " "))?
+}
+
+fn wanted() -> Vec<str> needs { sql.Db } fails { sql.Error } { [w.clone() for w in (store.read_setting(WANTED)? ?? "").split(" ") if !w.is_empty()] }
+
+/// Everything mined while the app was closed is written. The session under way gets today's prices like any
+/// other; those that are over see `price_past`.
+fn Engine.price_caught_up(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db, std.Log } fails { sql.Error } {
+    let current = e.rec[0].session.clone()
+    if !e.began.is_empty() { std.Log.info("Sessions added that were mined while the app was closed: ${e.began.len()}.") }
+    Engine.want_prices([id.clone() for id in e.began if !(current is .Some(c) && c == id)])?
+    e.price_past(now, asks)?
+    // The one that was under way at the last start may have ended before it had all its prices.
+    let was = e.was.clone()
+    if was is .Some(w) && !(current is .Some(c) && c == w) {
+        let once = market.Asked.new()
+        let gaps = once.gaps(w, e.game.material_ids(), e.settings.price_mode, now)?
+        if !gaps.is_empty() { e.send_ask(.Session { id: w.clone(), all: false }, move gaps, now, asks)? }
+    }
+    if current is .Some(_) { if e.rec[0].is_paused() { e.ask_gaps(now, asks)? } else { e.ask_all(now, asks)? } }
+}
+
+/// Gives the sessions that are over the prices of their own time as far as those are known, and asks for today's
+/// where they are not.
+fn Engine.price_past(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db } fails { sql.Error } {
+    let targets: Vec<market.Target> = []
+    for id in wanted()? {
+        let s = sql"SELECT MIN(start_time) AS start, MAX(stop_time) AS stop FROM session_time WHERE session_id = $id".query_one<Span>()?
+        // It may have been deleted since.
+        let .Some(start) = s.start else { continue }
+        let from: Option<i64> = try core.parse_iso(start)
+        let to: Option<i64> = try core.parse_iso(s.stop ?? start)
+        targets.push(market.Target { session: id.clone(), from: from ?? now, to: to ?? now })
+    }
+    if targets.is_empty() { return }
+    e.past = [market.average_past(targets, e.game.material_ids(), e.settings.station, e.settings.price_mode)?]
+    e.ask_past(now, asks)?
+}
+
+/// Asks for what the past sessions could not get from their own time.
+fn Engine.ask_past(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db } fails { sql.Error } {
+    e.past_at = now + PAST_RETRY_MS
+    e.send_ask(.Past, e.past[0].gaps(), now, asks)?
+}
+
+/// Keeps prices that came back.
+fn Engine.priced(mut e: Engine, p: Priced, now: i64) needs { sql.Db, std.Log } {
+    let nothing = p.prices.is_empty()
+    let whole = p.whom is .Check | .Session { all: true, .. }
+    // An answer about the source or station chosen before says nothing about the new one.
+    if p.source == e.settings.price_source && p.station == e.settings.station {
+        if !nothing { e.watch.prices = .Fine } else if whole { e.watch.prices = .Missing }
+    }
+    // Without any answer the sessions of the past go on waiting.
+    let past = p.whom is .Past
+    if past && nothing && !e.past.is_empty() && !e.past[0].gaps().is_empty() { return }
+    let done = try e.keep_prices(p, now)
+    if done is .Err(x) { std.Log.warn("Prices could not be saved: ${why(x)}") } else if past { e.past = [] }
+}
+
+fn Engine.keep_prices(e: Engine, p: Priced, now: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate) { tx =>
+        provide { sql.InTx(tx.id()) } {
+            match p.whom {
+                .Session { id, .. } => market.save_prices(id, p.prices, now)?
+                .Past => if !e.past.is_empty() {
+                    let _ = e.past[0].fill(p.prices, now)?
+                    store.write_setting(WANTED, "")?
+                }
+                _ => ()
+            }
+        }
+    }?
+}
+
+/// What there is to show now. `shown` is whether anybody looks.
+fn Engine.report(mut e: Engine, now: i64, shown: bool) -> Watch needs { std.sys.Fs } {
+    if e.rec.is_empty() { return e.watch.clone() }
+    let doing: Doing = if !e.rec[0].caught_up { .CatchingUp } else if e.rec[0].session is .None { .Watching } else if e.rec[0].is_paused() { .Paused } else { .Mining }
+    e.watch.doing = doing
+    e.watch.session = e.rec[0].session.clone() ?? ""
+    e.watch.pilots = e.rec[0].pilots().len()
+    e.watch.ahead = e.rec[0].clock_ahead()
+    e.watch.long = doing == .CatchingUp && e.rec[0].is_long()
+    e.watch.progress = e.rec[0].progress()
+    if doing == .Watching { e.watch.isk_hour = 0.0 }
+    // Who is there matters only while nobody mines.
+    if shown && doing is .Watching | .CatchingUp && now >= e.seen_at {
+        e.seen_at = now + SEEN_EVERY_MS
+        e.watch.seen = e.rec[0].seen()
+    }
+    e.watch.clone()
+}
+
+/// Gets the prices that are asked for, one request after the other, until nobody wants any more.
+fn price_task(asks: std.sync.Channel<Ask>, orders: std.sync.Channel<Order>) needs { core.Web, std.Log } {
+    loop {
+        match move (try asks.recv()) {
+            .Ok(a) => {
+                if a.whom == .Nobody { return }
+                let prices = market.ask_prices(a.source, a.place, a.types)
+                let _ = orders.send(.Prices(Priced { whom: a.whom.clone(), source: a.source, station: a.place.station, prices: move prices }))
+            }
+            .Err(_) => return
+        }
+    }
+}

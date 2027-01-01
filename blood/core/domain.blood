@@ -1,0 +1,111 @@
+/// What the gamelogs and the game data talk about.
+namespace core
+
+/// What kind of line an event came from.
+@derive(Copy, Eq)
+pub enum EventKind {
+    /// A normal mining cycle.
+    Tick
+    /// The extra ore of a critical success, written on its own line.
+    Crit
+    /// Ore lost from the rock. It names no ore and nobody receives it.
+    Residue
+}
+
+/// How an event kind is stored.
+pub fn kind_text(k: EventKind) -> str {
+    match k {
+        .Tick => "Tick"
+        .Crit => "Crit"
+        .Residue => "Residue"
+    }
+}
+
+/// True for ore that lands in somebody's hold. Residue does not.
+pub fn is_ore(k: EventKind) -> bool { k is .Tick | .Crit }
+
+/// One mining line of a gamelog.
+pub struct MiningEvent {
+    pub kind: EventKind
+    /// EVE's own time, not this PC's.
+    pub at: i64
+    pub pilot: i64
+    /// The ore's name as written, empty for residue.
+    pub ore: str
+    /// Nothing when the game data does not know the ore. 0 is a real type id, not "unknown".
+    pub type_id: Option<i64>
+    pub units: i64
+}
+
+/// What a pilot was in a session. The new app only ever writes `Miner`; the others come from
+/// sessions the old app saved.
+@derive(Copy, Eq)
+pub enum Role {
+    Miner
+    /// Counts only once they have mined something in that role.
+    Booster
+    /// Never counts.
+    Cyno
+    /// Never counts.
+    Combat
+}
+
+/// How a role is stored.
+pub fn role_text(r: Role) -> str {
+    match r {
+        .Miner => "Miner"
+        .Booster => "Booster"
+        .Cyno => "Cyno"
+        .Combat => "Combat"
+    }
+}
+
+/// A stored role, letter case included; nothing when it is not one.
+pub fn role_from(s: str) -> Option<Role> {
+    match s {
+        "Miner" => .Some(.Miner)
+        "Booster" => .Some(.Booster)
+        "Cyno" => .Some(.Cyno)
+        "Combat" => .Some(.Combat)
+        _ => .None
+    }
+}
+
+/// A pilot in a session.
+@derive(Eq)
+pub struct Pilot {
+    pub id: i64
+    pub name: str
+    pub role: Role = .Miner
+}
+
+/// An EVE item: something that can be mined, or something ore is refined into.
+@derive(Eq)
+pub struct Product {
+    pub type_id: i64
+    pub name: str
+    /// Cubic metres of one unit.
+    pub volume: f64
+    /// How many units go into one refining batch.
+    pub portion: i64
+}
+
+/// What one refining batch gives of one material, before the refining yield.
+@derive(Copy, Eq)
+pub struct Material {
+    pub type_id: i64
+    pub units: i64
+}
+
+/// A stretch of time. Both ends belong to it.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: i64
+    pub stop: i64
+}
+
+/// True when the moment lies in the span, its two ends included.
+pub fn Span.covers(s: Span, at: i64) -> bool { at >= s.start && at <= s.stop }
+
+/// How long the span lasts, in milliseconds.
+pub fn Span.length(s: Span) -> i64 { s.stop - s.start }

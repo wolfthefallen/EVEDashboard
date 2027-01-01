@@ -1,0 +1,180 @@
+/// Sessions: a searchable list on the left; one session, several, or all of them on the right.
+namespace evedashboard
+
+fn session_list(s: State, mut v: ui.View<Msg>, lw: f32, p: Pal, narrow: bool) {
+    let rows = s.shown_rows()
+    let hidden = false
+    for r in s.sessions { if r.archived { hidden = true } }
+    let st = v.style(ui.Style { bg: .Some(p.panel) })
+    v.col("list", ui.Box { w: .Fixed { pt: lw }, h: .Fill, style: st }) { mut v =>
+        v.row("bar", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+            let fs = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.line), bg: .Some(p.bg), color: .Some(if s.desk.find.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.ice) })
+            let spec = ui.FieldSpec { w: .Fill, h: p.px(32.0), font: .Some(ui.Font.sized(13.0 * p.z, ui.FACE_REGULAR)), style: fs }
+            v.field("find", "Find a session, pilot or ore", s.desk.find, spec, { move t => Msg.Find(move t) })
+            btn(mut v, p, "im", "Import", false, .Ask(.Import))
+        }
+        v.row("sort", ui.Box { h: p.px(30.0), gap: 2.0, align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+            for i in 0..SORTS.len() { quiet_pick(mut v, p, "s$i", SORTS[i].name(), s.desk.sort == SORTS[i], .Desk(.Sort(SORTS[i]))) }
+        }
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            all_row(s, mut v, p)
+            let month = ""
+            for i in rows {
+                let q = s.sessions[i]
+                if s.desk.sort == .Newest && q.month != month {
+                    v.row("mon$i", ui.Box { h: p.px(30.0), align: .End, pad: ui.Insets { left: 14.0, bottom: 5.0 } }) { mut v => say(mut v, p, "t", q.month, 12.0, ui.FACE_SEMIBOLD, p.dim) }
+                    month = q.month.clone()
+                }
+                session_row(s, q, mut v, p)
+            }
+            if rows.is_empty() { v.row("none", ui.Box { pad: ui.Insets.xy(14.0, 16.0) }) { mut v => say(mut v, p, "t", if s.sessions.is_empty() { "Your sessions show up here once you have mined." } else { "Nothing matches your search." }, 13.0, ui.FACE_REGULAR, p.dim) } }
+        }
+        rule(mut v, p, "r")
+        v.row("foot", ui.Box { min_h: 52.0 * p.z, gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
+            if s.desk.ticks.len() > 1 {
+                if narrow || s.desk.pane != .Compare { btn(mut v, p, "c", "Compare picked", true, .Desk(.Compare)) }
+                link_btn(mut v, p, "u", "Clear ${s.desk.ticks.len()} picked", .Desk(.Untick))
+            } else if s.desk.find.is_empty() { btn(mut v, p, "g", "Build from game logs", false, .Past(.Open)) } else { say(mut v, p, "n", core.some_of(rows.len(), "session"), 12.0, ui.FACE_REGULAR, p.dim) }
+            v.space()
+            if hidden { link_btn(mut v, p, "a", if s.desk.archived { "Hide archived" } else { "Show archived" }, .Desk(.Archived(!s.desk.archived))) }
+        }
+    }
+}
+
+/// One of a few choices, without a frame.
+fn quiet_pick(mut v: ui.View<Msg>, p: Pal, key: str, label: str, on_it: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0 * p.z, 4.0 * p.z), radius: 5.0, bg: .Some(if on_it { p.pick } else { ui.Color.clear() }), hover_bg: .Some(if on_it { p.pick } else { p.hover })
+        color: .Some(if on_it { p.text } else { p.dim }), hover_color: .Some(p.text), font: ui.Font.sized(12.0 * p.z, ui.FACE_REGULAR)
+    })
+    v.button_styled(key, label, st, move msg)
+    v.describe_radio(on_it)
+}
+
+fn row_style(mut v: ui.View<Msg>, p: Pal, sel: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(if sel { p.pick } else { ui.Color.clear() }), hover_bg: .Some(if sel { p.pick } else { p.hover }), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice) })
+}
+
+fn all_row(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let st = row_style(mut v, p, s.desk.pane == .AllTime)
+    v.row("all", ui.Box { h: p.px(58.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Desk(.AllTime))
+        v.describe_label("All time")
+        v.col("x", ui.Box { gap: 1.0 }) { mut v =>
+            say(mut v, p, "a", "All time", 14.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, p, "b", "${core.some_of(s.desk.count, "session")}, ${core.some_of(whole_secs(s.desk.all.secs) / 3600, "hour")}", 12.0, ui.FACE_REGULAR, p.dim)
+        }
+        cell(mut v, p, "i", core.glance(s.desk.all.worth.isk), p.px(80.0), 17.0, NUM, p.good, true)
+    }
+}
+
+fn session_row(s: State, q: SessionRow, mut v: ui.View<Msg>, p: Pal) {
+    let ticked = s.desk.ticked(q.id)
+    let sel = match s.desk.pane { .AllTime => false, .Compare => ticked, .One => q.id == s.desk.at }
+    let st = row_style(mut v, p, sel)
+    v.row(q.id, ui.Box { h: p.px(54.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Open(q.id.clone()))
+        v.describe_label("${q.name}, ${q.day}")
+        check(mut v, p, "c", "Pick ${q.name}", ticked, .Desk(.Tick(q.id.clone())))
+        v.col("x", ui.Box { gap: 1.0 }) { mut v =>
+            cell(mut v, p, "a", q.name, .Fill, 13.5, ui.FACE_SEMIBOLD, if q.archived { p.dim } else { p.text }, false)
+            let more = if q.ready { ", ${core.dur(whole_secs(q.total.secs))}, ${core.some_of(q.pilots, "pilot")}" } else { "" }
+            cell(mut v, p, "b", "${if s.desk.sort == .Newest { q.day.clone() } else { core.date_of(q.start) }}$more${if q.archived { ", archived" } else { "" }}", .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+        }
+        cell(mut v, p, "i", if !q.ready { "" } else if s.desk.sort == .Rate { "${core.glance(q.rate())}/h" } else { core.glance(q.total.worth.isk) }, p.px(70.0), 15.0, NUM, p.text, true)
+    }
+}
+
+/// Where the list is in a wide or a narrow window.
+fn list_place(wide: bool) -> ui.Id {
+    let root = ui.Id.root().child("root")
+    let page = if wide { root.child("page") } else { root }
+    page.child("list").child("rows")
+}
+
+/// Scrolls the list to one of its lines, or without one to its top. The toolkit does this for nothing by itself, not even for what has the focus.
+fn reveal(mut r: ui.app.Runner<Win, Msg>, w: Win, id: str) {
+    let .Some(ix) = r.find_slot(w) else { return }
+    let .Some(slot) = r.take_slot(ix) else { return }
+    for wide in [true, false] {
+        let list = list_place(wide)
+        let .Some(room) = slot.session.scene.rect_of(list) else { continue }
+        let .Some(range) = slot.session.scene.scroll_range_of(list) else { continue }
+        let by = 0.0f32 - slot.session.scene.scroll_of(list)
+        if !id.is_empty() {
+            let .Some(row) = slot.session.scene.rect_of(list.child(id)) else { continue }
+            let below = row.y + row.h - room.y - room.h
+            by = if row.y < room.y { row.y - room.y } else if below > 0.0 { below } else { 0.0 }
+        }
+        let now = slot.session.scene.now_ns
+        if by != 0.0 && slot.session.scene.eph.scroll_by(list, by, range.most, now) { slot.session.scene.invalidate() }
+    }
+    r.restore_slot(ix, move slot)
+}
+
+/// The page itself. `own` is true in its own window, where the button brings it back.
+fn sessions(s: State, mut v: ui.View<Msg>, p: Pal, own: bool) {
+    if s.store != .Open { no_store(s, mut v, p); return }
+    let w = v.width()
+    let narrow = p.narrow(w)
+    if s.past.open { build_page(s, mut v, w, p, narrow); return }
+    v.key(.Down, ui.Mods {}, .Desk(.Step(true)))
+    v.key(.Up, ui.Mods {}, .Desk(.Step(false)))
+    if narrow {
+        if !s.desk.deep { session_list(s, mut v, w, p, true); return }
+        if s.desk.doubt == .None { v.key(.Escape, ui.Mods {}, .Desk(.List)) }
+        v.scroll("detail", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            v.row("back", ui.Box { w: .Hug }) { mut v => btn(mut v, p, "b", "Back to sessions", false, .Desk(.List)) }
+            pane(s, mut v, w - 32.0, p, true, own)
+        }
+        return
+    }
+    let lw: f32 = 400.0 * p.z
+    v.row("page", ui.Box { h: .Fill }) { mut v =>
+        session_list(s, mut v, lw, p, false)
+        v.scroll("detail", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets.xy(28.0, 20.0) }) { mut v => pane(s, mut v, w - lw - 56.0, p, false, own) }
+    }
+}
+
+priv fn pane(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, narrow: bool, own: bool) {
+    if s.desk.doubt != .None { doubt(s, mut v, p); return }
+    match s.desk.pane {
+        .AllTime => all_time(s, mut v, w, p, own)
+        .Compare => if narrow { compare_narrow(s, mut v, w, p) } else { compare(s, mut v, w, p, own) }
+        .One => if s.open.id.is_empty() {
+            say(mut v, p, "pick", if s.sessions.is_empty() { "Nothing mined yet." } else { "Pick a session in the list." }, 14.0, ui.FACE_REGULAR, p.dim)
+        } else { one_session(s, mut v, w, p, narrow, own) }
+    }
+}
+
+/// Asks before something that changes what is saved.
+fn doubt(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let gone = s.desk.doubt is .Delete
+    let n = s.desk.ticks.len()
+    let into: u64 = 0
+    for r in s.sessions { if r.into == s.open.id { into += 1 } }
+    let old = !archived_note(s, s.open.id).is_empty()
+    let title = if gone { "Delete ${s.open.name}?" } else { "Combine $n sessions into one?" }
+    let what = if !gone { "The new session holds everything they have. They stay in the list as archived, and deleting the new one brings them back." }
+        else if into > 0 { "The ${core.some_of(into, "session")} it was made of ${if into == 1 { "comes" } else { "come" }} back." }
+        else if old { "The combined session it went into keeps its ore." }
+        else if s.watch.session == s.open.id { "It is still under way. What is mined from now on begins a new session." }
+        else { "This cannot be undone. While its gamelogs are still there, you can build it from them again." }
+    v.key(.Escape, ui.Mods {}, .Desk(.Consider(.None)))
+    v.col("doubt", ui.Box { gap: 12.0, pad: ui.Insets { top: 24.0 } }) { mut v =>
+        say(mut v, p, "t", title, 24.0, NUM_BOLD, p.text)
+        say(mut v, p, "w", what, 14.0, ui.FACE_REGULAR, p.dim)
+        v.row("b", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            btn(mut v, p, "y", if gone { "Delete it" } else { "Combine them" }, true, .Desk(.Do))
+            btn(mut v, p, "n", if gone { "Keep it" } else { "Leave them" }, false, .Desk(.Consider(.None)))
+        }
+    }
+}
+
+/// Moves a page to a window of its own, or back.
+fn pop_btn(mut v: ui.View<Msg>, p: Pal, w: Win, own: bool) { btn(mut v, p, "po", if own { "Bring back" } else { "Pop out" }, false, if own { .Unpop(w) } else { .Pop(w) }) }
+
+/// A tab while its page is in a window of its own.
+fn away(t: Tab, mut v: ui.View<Msg>, p: Pal) {
+    notice(mut v, p, "${t.name()} is in its own window", ["Closing that window brings it back here too."]) { mut v => btn(mut v, p, "a", "Bring back", true, .Unpop(t.win())) }
+}

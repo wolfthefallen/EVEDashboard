@@ -1,0 +1,85 @@
+/// Crystals: which one to load, for the deposit you are sitting in.
+namespace evedashboard
+
+fn State.minerals(s: State, name: str) -> str {
+    for i in 0..core.ROCKS.len() { if core.ROCKS[i].name == name && i < s.rocks.len() { return s.rocks[i].clone() } }
+    ""
+}
+
+fn tint(c: core.Crystal, p: Pal) -> ui.Color {
+    match c { .Simple => p.ice, .Coherent => p.dim, .Variegated => ui.Color.mix_srgb(rgb(0x9B7BFFu32), p.text, 0.12), .Complex => p.warn }
+}
+
+fn kinds_line(deposit: u64) -> str {
+    if deposit == 0 { return "Every ore, grouped by the crystal it needs." }
+    let k: u64 = 0
+    for i in 0..core.CRYSTALS.len() { if !core.rocks_of(deposit, core.CRYSTALS[i]).is_empty() { k += 1 } }
+    if k == 1 { "One crystal type covers every ore here." } else { "Bring $k crystal types to mine everything here." }
+}
+
+fn crystals_page(s: State, mut v: ui.View<Msg>, p: Pal, own: bool) {
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let at = core.deposit_index(s.set.crystals)
+    if narrow && s.page == .Deposits { deposits(at, mut v, p, w, true); return }
+    v.row("page", ui.Box { h: .Fill }) { mut v =>
+        if !narrow { deposits(at, mut v, p, 270.0 * p.z, false) }
+        v.scroll("main", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.xy(if narrow { 16.0 } else { 28.0 }, 20.0) }) { mut v =>
+            if narrow { v.row("pick", ui.Box {}) { mut v => btn(mut v, p, "b", "Change deposit", false, .Show(.Deposits)) } }
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                    say(mut v, p, "a", if at == 0 { "All ores" } else { "Large ${core.DEPOSITS[at].name} Deposit" }, 24.0, NUM_BOLD, p.text)
+                    say(mut v, p, "b", kinds_line(at), 14.0, ui.FACE_REGULAR, p.dim)
+                }
+                if !narrow { pop_btn(mut v, p, .Crystals, own) }
+            }
+            for i in 0..core.CRYSTALS.len() {
+                let c = core.CRYSTALS[i]
+                let list = core.rocks_of(at, c)
+                if !list.is_empty() { crystal_block(s, c, list, mut v, p, narrow) }
+            }
+        }
+    }
+}
+
+fn crystal_block(s: State, c: core.Crystal, list: [str], mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    v.row(c.name(), ui.Box { gap: 24.0 }) { mut v =>
+        v.col("n", ui.Box { w: p.px(if narrow { 96.0 } else { 150.0 }), gap: 6.0, pad: ui.Insets { top: 9.0 } }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(tint(c, p)), radius: 2.0 })
+            v.rect("k", ui.Box { w: p.px(34.0), h: .Fixed { pt: 4.0 }, style: st })
+            say(mut v, p, "t", c.name(), if narrow { 16.0 } else { 20.0 }, NUM_BOLD, p.text)
+        }
+        v.col("r", ui.Box {}) { mut v =>
+            for i in 0..list.len() {
+                rule(mut v, p, "l$i")
+                v.row("o$i", ui.Box { h: p.px(38.0), gap: 16.0, align: .Center }) { mut v =>
+                    cell(mut v, p, "a", list[i], if narrow { .Fill } else { p.px(110.0) }, 14.5, ui.FACE_SEMIBOLD, p.text, false)
+                    if !narrow { cell(mut v, p, "b", s.minerals(list[i]), .Fill, 13.0, ui.FACE_REGULAR, p.dim, false) }
+                }
+            }
+        }
+    }
+}
+
+/// The deposits to pick from. In a narrow window they are a page of their own.
+fn deposits(at: u64, mut v: ui.View<Msg>, p: Pal, w: f32, alone: bool) {
+    let n = core.DEPOSITS.len()
+    if alone { v.key(.Escape, ui.Mods {}, .Show(.None)) }
+    v.key(.Down, ui.Mods {}, .Deposit(if at + 1 < n { at + 1 } else { at }))
+    v.key(.Up, ui.Mods {}, .Deposit(if at > 0 { at - 1 } else { 0 }))
+    let ls = v.style(ui.Style { bg: .Some(p.panel) })
+    v.col("dep", ui.Box { w: .Fixed { pt: w }, h: .Fill, style: ls, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
+        v.row("t", ui.Box { h: p.px(30.0), pad: ui.Insets.xy(20.0, 0.0) }) { mut v => say(mut v, p, "a", "Large deposits", 12.0, ui.FACE_REGULAR, p.dim) }
+        for i in 0..n {
+            let q = core.DEPOSITS[i]
+            let st = row_style(mut v, p, i == at)
+            v.row("d$i", ui.Box { h: p.px(42.0), align: .Center, pad: ui.Insets.xy(20.0, 0.0), style: st }) { mut v =>
+                v.on_click(.Deposit(i))
+                if alone { v.on_click(.PickDeposit(i)) }
+                v.describe_label(q.name)
+                cell(mut v, p, "a", q.name, .Fill, 14.0, ui.FACE_SEMIBOLD, p.text, false)
+                cell(mut v, p, "b", q.gives, p.px(90.0), 12.5, ui.FACE_REGULAR, p.dim, true)
+            }
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace store
+
+const CONFIG: str = "config.yaml"
+const USUAL: str = "Documents/EVE/logs/Gamelogs"
+
+/// What the config file with this text gives, or why it is refused.
+fn reads(text: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.write(CONFIG, std.bytes.of_str(text))?
+    let found = log_folder(CONFIG, USUAL) catch {
+        Refused { reason } => return "refused: $reason"
+        _ => ?
+    }
+    if found is .Chosen(path) { path.clone() } else { "not chosen" }
+}
+
+test "without a config file EVE's usual folder is used if it is there" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        assert log_folder(CONFIG, USUAL)? == .Missing(USUAL)
+        std.sys.Fs.make_dir_all(USUAL)?
+        assert log_folder(CONFIG, USUAL)? == .Usual(USUAL)
+    } }
+}
+
+test "the chosen folder is used, there or not" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        assert reads("gamelog_path: D:\\test\\path\n")? == "D:\\test\\path"
+        assert reads("other: 1\ngamelog_path: \"D:\\\\quoted path\"\n")? == "D:\\quoted path"
+        assert reads("gamelog_path:   D:\\spaces around   \n")? == "D:\\spaces around"
+    } }
+}
+
+test "names between percent signs are filled in, unknown ones stay" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let temp = std.sys.Env.var("TEMP") ?? ""
+        assert !temp.is_empty()
+        assert reads("gamelog_path: '%TEMP%\\foo'\n")? == "$temp\\foo"
+        assert reads("gamelog_path: 'D:\\%NO_SUCH_NAME_HERE%\\100%'\n")? == "D:\\%NO_SUCH_NAME_HERE%\\100%"
+    } }
+}
+
+test "a config file that makes no sense is refused, not ignored" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(USUAL)?
+        for text in ["some_other_key: some_value\n", "gamelog_path:\n", "gamelog_path: ''\n", ""] {
+            assert reads(text)?.contains("does not say where the gamelogs are")
+        }
+        assert reads("gamelog_path: \"unterminated\n")?.contains("has a mistake in line")
+    } }
+}
+
+test "a saved folder reads back the same" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        for folder in ["D:\\EVE\\logs\\Gamelogs", "D:\\it's mine: # 1\\logs", "\\\\server\\share\\100% EVE"] {
+            save_log_folder(CONFIG, folder)?
+            assert log_folder(CONFIG, USUAL)? == .Chosen(folder.clone())
+        }
+    } }
+}

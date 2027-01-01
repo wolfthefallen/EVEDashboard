@@ -1,0 +1,51 @@
+/// Reading the game data.
+namespace sde
+
+/// Fullerites and the gases of cosmic signatures. They are mined but not refined, so they are not `is_ore`.
+const GAS_GROUP: i64 = 711
+
+@derive(sql.Row)
+struct OreRow { type_id: i64, name: str, volume: f64, portion: i64 }
+
+@derive(sql.Row)
+struct MaterialRow { ore: i64, type_id: i64, units: i64, name: str }
+
+/// Everything about ore, gas and what they are refined into, held in memory.
+pub fn read_ores() -> core.GameData needs { sql.Db } fails { sql.Error } {
+    let out = core.GameData.new()
+    for r in sql"SELECT type_id, name, volume, portion_size AS portion FROM types WHERE is_ore = 1 OR group_id = $GAS_GROUP ORDER BY type_id".query_as<OreRow>()? {
+        out.add_ore(core.Product { type_id: r.type_id, name: r.name.clone(), volume: r.volume, portion: r.portion })
+    }
+    for r in sql"SELECT tm.type_id AS ore, tm.material_type_id AS type_id, tm.quantity AS units, mt.name AS name FROM type_materials tm JOIN types t ON t.type_id = tm.type_id JOIN types mt ON mt.type_id = tm.material_type_id WHERE t.is_ore = 1 ORDER BY tm.type_id, tm.material_type_id".query_as<MaterialRow>()? {
+        out.add_material(r.ore, core.Material { type_id: r.type_id, units: r.units }, r.name)
+    }
+    move out
+}
+
+/// The type id of any item, ore or not, by its name in any letter case.
+pub fn find_type(name: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let wanted = std.text.trim(name)
+    if wanted.is_empty() { return .None }
+    sql"SELECT type_id FROM types WHERE name = $wanted COLLATE NOCASE ORDER BY type_id LIMIT 1".scalar_opt<i64>()?
+}
+
+/// When CCP's data was built, or nothing with a warning when the file does not say.
+pub fn build_time() -> Option<i64> needs { sql.Db, std.Log } fails { sql.Error } {
+    let text = std.text.trim(sql"SELECT build_time FROM meta WHERE id = 1".scalar_opt<str>()? ?? "")
+    let at = core.parse_iso(text) catch {
+        _ => {
+            std.Log.warn("The game data does not say when it was built: '$text'")
+            return .None
+        }
+    }
+    .Some(at)
+}
+
+/// Puts the game data that came with the app at `path` unless there is a file already. True when it did.
+pub fn ensure_file(path: str, shipped: [u8]) -> bool needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return false }
+    if std.path.parent_view(path) is .Some(folder) { std.sys.Fs.make_dir_all(folder.to_owned())? }
+    std.sys.Fs.write_atomic(path, shipped)?
+    std.Log.info("The game data that came with the app is now at $path.")
+    true
+}

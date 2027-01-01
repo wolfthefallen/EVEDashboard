@@ -3,13 +3,47 @@
 Release notes for EVE Dashboard, newest first.
 
 **How a release happens.** The CI workflow (`.github/workflows/ci.yml`) creates the GitHub
-release itself: when a commit lands on `master` whose `<Version>` in `Directory.Build.props` has no
-`v<Version>` tag yet, it builds, tests, publishes the single-file `EVEDashboard.exe` (+ a zip), and
-publishes release `v<Version>` with the matching `## v<Version>` section of this file as the notes
-(GitHub's auto-generated notes are used if the section is missing).
+release itself: when a commit lands on `master` whose version has no `v<version>` tag yet, it checks,
+tests and builds `EVEDashboard.exe` (+ a zip), and publishes release `v<version>` with the matching
+`## v<version>` section of this file as the notes (GitHub's auto-generated notes are used if the section
+is missing).
 
-To ship a version: bump `<Version>`, write its `## v<Version>` section here, merge to `master`.
+To ship a version: set it in `blood/app/main.blood` and `blood/app/package.blood` (the build refuses two
+different ones), write its `## v<version>` section here, merge to `master`. A trial version such as
+`0.2.0-beta.1` is never released from `master`.
 Inside a version section use `###` or lower for sub-headings - `##` marks the next version.
+
+## v0.2.0
+
+**EVE Dashboard is new from the ground up.** It does the same job with a new look, in one 15 MB file, and
+uses a fraction of the memory.
+
+**Before you replace the old version:** close it first. From now on the app may keep running as an icon
+beside the clock, so for later updates right-click that icon and choose **Quit**.
+
+**Your data comes along.** All sessions, prices and settings are kept. The first start makes a backup beside
+them (`session.sqlite.pre-blood-*.bak`), and version 0.1.5 can still open them if you want to go back.
+
+**New**
+- **It just runs** - no fleet to set up, no session to start. The first ore starts one, a break pauses it, the next ore resumes it, and every EVE day gets its own.
+- **It catches up** - what you mined while the app was closed is added at the next start.
+- **An icon beside the clock** - close the window and it carries on recording, with 25 to 50 MB of memory. It can start with Windows if you tick that in Settings. Both can be switched off.
+- **Live** - one table with a row for each pilot, how the last minutes went, and the columns you choose, in your order and as wide as you drag them.
+- **Sessions** - search by name, pilot, ore or month, sort by ISK, compare as many as you tick, and see when you mined and when you paused.
+- **Build from game logs** - a year at a glance. Click or drag over the days you want.
+- **Sell** - copy your inventory in EVE, press Ctrl+V, and see every station side by side.
+- **Windows of their own** for Sessions, Sell and Crystals. Each remembers its place.
+- **Three text sizes**, besides light and dark.
+
+**Gone**
+- **Excel export.** Session files work as before, also those of older versions.
+- **Fleets and roles.** Old sessions keep the roles they have, and Cyno and Combat still do not count in them.
+- **Tiles and their settings** - hiding, reordering and styling single figures. The column menu takes their place.
+
+**Good to know**
+- It needs 64-bit Windows 10 or 11 and a processor from about 2013 or later.
+- Windows or your antivirus may warn about it, since it is new and not signed.
+- Ice is not recorded, as before.
 
 ## v0.1.5
 

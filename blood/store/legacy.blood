@@ -1,0 +1,191 @@
+/// The oldest stores numbered their sessions 1, 2, 3 and kept prices without a session. This gives each
+/// session the id it would have today and each price the session it was fetched in.
+namespace store
+
+/// Why an old store could not be upgraded. The store is then exactly as it was.
+pub struct Refused { pub reason: str }
+
+/// True for a store whose sessions are still numbered.
+pub fn has_number_ids() -> bool needs { sql.Db } fails { sql.Error } {
+    for c in columns("session")? {
+        if c.name == "session_id" { return std.text.ascii_lower_str(c.kind).contains("int") }
+    }
+    false
+}
+
+@derive(sql.Row)
+struct OldSession { id: i64, name: str }
+
+@derive(sql.Row)
+struct OldTime { id: i64, session: i64, start: str, stop: Option<str> }
+
+@derive(sql.Row)
+struct OldPrice { id: i64, at: str }
+
+/// When a session ran, from its first start to its last stop, in nanoseconds.
+struct Window { new_id: str, from: i64, to: i64 }
+
+const NEW_TABLES: str = """
+    CREATE TABLE session_new (
+        session_id TEXT PRIMARY KEY,
+        name       TEXT NOT NULL,
+        notes      TEXT
+    );
+    CREATE TABLE session_time_new (
+        session_time_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT    NOT NULL REFERENCES session(session_id),
+        start_time      TEXT    NOT NULL,
+        stop_time       TEXT,
+        is_pause        INTEGER NOT NULL CHECK (is_pause IN (0, 1))
+    );
+    CREATE TABLE session_pilot_new (
+        session_id TEXT    NOT NULL REFERENCES session(session_id),
+        pilot_id   INTEGER NOT NULL REFERENCES pilot(pilot_id),
+        role       TEXT    NOT NULL DEFAULT 'Miner'
+                           CHECK (role IN ('Miner','Booster','Cyno','Combat')),
+        PRIMARY KEY (session_id, pilot_id)
+    );
+    CREATE TABLE log_new (
+        log_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id    TEXT    NOT NULL REFERENCES session(session_id),
+        pilot_id      INTEGER NOT NULL REFERENCES pilot(pilot_id),
+        eve_timestamp TEXT    NOT NULL,
+        event_kind    TEXT    NOT NULL CHECK (event_kind IN ('Tick','Crit','Residue','Depleted')),
+        type_id       INTEGER,
+        units         INTEGER,
+        volume_m3     REAL,
+        role          TEXT    NOT NULL DEFAULT 'Miner'
+                              CHECK (role IN ('Miner','Booster','Cyno','Combat'))
+    );
+    CREATE TABLE market_data_new (
+        marketdata_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        type_id       INTEGER NOT NULL,
+        station_id    INTEGER NOT NULL REFERENCES market_stations(station_id),
+        session_id    TEXT    NOT NULL,
+        fetched_at    TEXT    NOT NULL,
+        isk_buy       REAL,
+        isk_sell      REAL
+    );
+    CREATE TABLE new_ids (old_id INTEGER PRIMARY KEY, new_id TEXT NOT NULL);
+    CREATE TABLE price_owners (marketdata_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL);
+    """
+
+const COPY: str = """
+    INSERT INTO session_new (session_id, name, notes)
+        SELECT m.new_id, s.name, s.notes
+        FROM session s JOIN new_ids m ON m.old_id = s.session_id;
+    INSERT INTO session_time_new (session_time_id, session_id, start_time, stop_time, is_pause)
+        SELECT st.session_time_id, m.new_id, st.start_time, st.stop_time, st.is_pause
+        FROM session_time st JOIN new_ids m ON m.old_id = st.session_id;
+    INSERT INTO session_pilot_new (session_id, pilot_id, role)
+        SELECT m.new_id, sp.pilot_id, sp.role
+        FROM session_pilot sp JOIN new_ids m ON m.old_id = sp.session_id;
+    INSERT INTO log_new (log_id, session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role)
+        SELECT l.log_id, m.new_id, l.pilot_id, l.eve_timestamp, l.event_kind, l.type_id, l.units, l.volume_m3, l.role
+        FROM log l JOIN new_ids m ON m.old_id = l.session_id;
+    INSERT INTO market_data_new (marketdata_id, type_id, station_id, session_id, fetched_at, isk_buy, isk_sell)
+        SELECT md.marketdata_id, md.type_id, md.station_id,
+               COALESCE(o.session_id, '0000000000000000000000000000000000000000000000000000000000000000'),
+               md.fetched_at, md.isk_buy, md.isk_sell
+        FROM market_data md LEFT JOIN price_owners o ON o.marketdata_id = md.marketdata_id;
+    DROP TABLE log;
+    DROP TABLE session_pilot;
+    DROP TABLE session_time;
+    DROP TABLE market_data;
+    DROP TABLE session;
+    ALTER TABLE session_new RENAME TO session;
+    ALTER TABLE session_time_new RENAME TO session_time;
+    ALTER TABLE session_pilot_new RENAME TO session_pilot;
+    ALTER TABLE log_new RENAME TO log;
+    ALTER TABLE market_data_new RENAME TO market_data;
+    DROP TABLE new_ids;
+    DROP TABLE price_owners;
+    """
+
+/// Rebuilds the five tables that name a session. All of it happens or none of it.
+pub fn replace_number_ids() needs { sql.Db, std.Log } fails { sql.Error, Refused } {
+    // The tables point at each other and are replaced one by one, so the links are only checked again
+    // once all of them are there.
+    let (tx, _) = sql.Db.begin_with_foreign_keys(.Off)?
+    rebuild_in(tx) catch {
+        Refused { reason } => {
+            undo(tx)
+            fail Refused { reason }
+        }
+        e => {
+            undo(tx)
+            fail e
+        }
+    }
+    sql.Db.commit(tx)?
+}
+
+fn undo(tx: u64) needs { sql.Db, std.Log } {
+    // Some failures undo the work by themselves. Either way the store is as it was, and the reason that
+    // matters is the first one.
+    sql.Db.rollback(tx) catch { e => std.Log.warn("Undoing the upgrade said: ${std.text.show(e)}") }
+}
+
+/// Runs statements that end in `;` one by one, which is the only way inside a transaction. None of them
+/// has a `;` in its text.
+fn run_each(statements: str) needs { sql.Db } fails { sql.Error } {
+    for one in std.text.split(statements, ";") {
+        if !std.text.trim(one).is_empty() { let _ = sql.exec(one, [])? }
+    }
+}
+
+fn rebuild_in(tx: u64) needs { sql.Db } fails { sql.Error, Refused } {
+    provide { sql.InTx(tx) } { rebuild()? }
+}
+
+fn rebuild() needs { sql.Db } fails { sql.Error, Refused } {
+    let sessions = sql"SELECT session_id AS id, name FROM session ORDER BY session_id".query_as<OldSession>()?
+    let times = sql"SELECT session_time_id AS id, session_id AS session, start_time AS start, stop_time AS stop FROM session_time ORDER BY session_time_id".query_as<OldTime>()?
+    let windows: Vec<Window> = []
+    run_each(NEW_TABLES)?
+    let used: Set<str> = Set.new()
+    for s in sessions {
+        let w = window_of(s, times)?
+        if !used.insert(w.new_id.clone()) {
+            fail Refused { reason: "Two sessions are called '${s.name}' and start at the same moment, so they would become one." }
+        }
+        let _ = sql"INSERT INTO new_ids (old_id, new_id) VALUES (${s.id}, ${w.new_id})".exec()?
+        windows.push(move w)
+    }
+    for p in sql"SELECT marketdata_id AS id, fetched_at AS at FROM market_data".query_as<OldPrice>()? {
+        let at = nanos(p.at)?
+        let owner: Option<u64> = .None
+        let owners: u64 = 0
+        for i in 0..windows.len() {
+            if at >= windows[i].from && at <= windows[i].to { owner = .Some(i); owners += 1 }
+        }
+        // A price fetched in no session, or in two at once, belongs to none.
+        if owners == 1 && owner is .Some(i) {
+            let _ = sql"INSERT INTO price_owners (marketdata_id, session_id) VALUES (${p.id}, ${windows[i].new_id})".exec()?
+        }
+    }
+    run_each(COPY)?
+}
+
+/// A session's new id and when it ran. Its first row is the moment it was started.
+fn window_of(s: OldSession, times: [OldTime]) -> Window fails { Refused } {
+    let out = Window { new_id: "", from: 0, to: 0 }
+    for t in times {
+        if t.session != s.id { continue }
+        let from = nanos(t.start)?
+        let to = nanos(t.stop ?? t.start)?
+        if out.new_id.is_empty() {
+            out = Window { new_id: core.session_id(s.name, t.start), from, to }
+        } else {
+            if from < out.from { out.from = from }
+            if to > out.to { out.to = to }
+        }
+    }
+    if out.new_id.is_empty() { fail Refused { reason: "The session '${s.name}' has no start time." } }
+    move out
+}
+
+fn nanos(at: str) -> i64 fails { Refused } {
+    let t = std.time.parse_rfc3339(at) catch { _ => fail Refused { reason: "'$at' is not a time." } }
+    t.ns
+}

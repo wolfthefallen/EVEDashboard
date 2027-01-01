@@ -1,0 +1,232 @@
+/// The page that builds sessions from gamelogs: a year of days to pick from, or in a narrow window a month.
+namespace evedashboard
+
+fn build_page(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, narrow: bool) {
+    let side: f32 = if narrow { 16.0 } else { 28.0 }
+    let room = w - side * 2.0
+    let x = s.past
+    v.key(.Escape, ui.Mods {}, .Past(.Close))
+    v.scroll("build", ui.Box { h: .Fill, gap: if narrow { 18.0 } else { 22.0 }, pad: ui.Insets.xy(side, 20.0) }) { mut v =>
+        if narrow {
+            v.row("bk", ui.Box { gap: 8.0 }) { mut v => build_buttons(x, mut v, p) }
+            build_title(s, mut v, p)
+        } else {
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                build_title(s, mut v, p)
+                build_buttons(x, mut v, p)
+            }
+        }
+        if x.stage == .Reading || x.stage == .Building { meter(mut v, "bar", smaller(room, 520.0 * p.z), 6.0, if x.of > 0 { x.done.to_f32() / x.of.to_f32() } else { 0.0 }, p.ice, p.line) }
+        if x.result is .Some(r) { say(mut v, p, "came", r.line(), 14.0, ui.FACE_SEMIBOLD, if r.failed.is_empty() { p.good } else { p.warn }) }
+        if x.days.is_empty() { return }
+        if narrow { options(x, mut v, room, p); month_grid(x, mut v, room, p) } else {
+            year_grid(x, mut v, room, p)
+            rule(mut v, p, "r")
+            options(x, mut v, smaller(room, 640.0 * p.z), p)
+        }
+        day_list(x, mut v, smaller(room, 760.0 * p.z), p, narrow)
+    }
+}
+
+fn build_title(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let x = s.past
+    let open = x.days.count({ d => !d.saved })
+    let line = match x.stage {
+        .Waiting => "This begins as soon as the app has caught up with what you mined."
+        .Reading => if x.of > 0 { "Reading your game logs, ${core.commas(x.done)} of ${core.commas(x.of)}" } else { "Reading your game logs" }
+        .Planning => "Working out the days"
+        .Building => "Building session ${x.done + 1} of ${x.of}"
+        .Ready => if x.days.is_empty() { "There is no mining in the game logs at ${s.watch.folder}." } else if open == 0 { "Every mining day in your game logs is saved already." }
+            else { "You have logs for ${core.some_of(open, "mining day")} that ${if open == 1 { "isn't saved as a session" } else { "aren't saved as sessions" }} yet." }
+    }
+    v.col("x", ui.Box { gap: 3.0 }) { mut v =>
+        say(mut v, p, "a", "Build from game logs", 24.0, NUM_BOLD, p.text)
+        say(mut v, p, "b", line, 14.0, ui.FACE_REGULAR, p.dim)
+    }
+}
+
+fn build_buttons(x: Past, mut v: ui.View<Msg>, p: Pal) {
+    if x.stage == .Building { btn(mut v, p, "s", "Cancel", false, .Past(.Stop)); return }
+    btn(mut v, p, "c", "Back to sessions", false, .Past(.Close))
+    let n = x.count()
+    if x.stage == .Ready && n > 0 { btn(mut v, p, "g", "Build ${core.some_of(n, "session")}", true, .Past(.Build)) }
+}
+
+fn options(x: Past, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    v.col("opts", ui.Box { w: .Fixed { pt: w }, gap: 8.0 }) { mut v =>
+        setting(mut v, p, "o1", "One session per day", "Off makes a single session from everything picked.") { mut v => toggle(mut v, p, "s", "One session per day", x.each, .Past(.Each(!x.each))) }
+        setting(mut v, p, "o2", "Combine with saved sessions from the same day", "Off leaves them alone and skips their time, so nothing counts twice.") { mut v => toggle(mut v, p, "s", "Combine with saved sessions from the same day", x.merge, .Past(.Merge(!x.merge))) }
+    }
+}
+
+@derive(Copy, Eq)
+enum Cell { Empty, Out, In, Saved }
+
+/// What each day from `from` on is, `n` days long.
+fn Past.cells(x: Past, from: i64, n: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.filled(n, Cell.Empty)
+    for d in x.days {
+        if d.day < from || d.day >= from + n.to_i64() { continue }
+        out[(d.day - from).to_u64()] = if d.saved { .Saved } else if x.takes(d) { .In } else { .Out }
+    }
+    move out
+}
+
+fn Cell.ink(c: Cell, p: Pal) -> ui.Color { match c { .Empty => p.line.with_alpha(0.6), .Out => ui.Color.clear(), .In => p.ice, .Saved => p.good.with_alpha(0.45) } }
+
+fn keys(mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    v.row("keys", ui.Box { gap: if narrow { 12.0 } else { 20.0 }, align: .Center }) { mut v =>
+        for (key, c, label) in [("a", Cell.In, "Will be built"), ("d", Cell.Out, "Left out"), ("b", Cell.Saved, if narrow { "Saved" } else { "Already saved" }), ("c", Cell.Empty, "No mining")] {
+            v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center }) { mut v =>
+                let st = v.style(ui.Style { bg: .Some(c.ink(p)), radius: 3.0, border_w: 1.0, border: .Some(if c == .Out { p.ice } else { ui.Color.clear() }) })
+                v.rect("k", ui.Box { w: p.px(12.0), h: p.px(12.0), style: st })
+                say(mut v, p, "t", label, 12.5, ui.FACE_REGULAR, p.dim)
+            }
+        }
+        if !narrow {
+            v.space()
+            say(mut v, p, "h", "Click a day to leave it out, or drag across a range", 12.5, ui.FACE_REGULAR, p.faint)
+        }
+    }
+}
+
+const LABEL_W: f32 = 34.0
+
+/// A year as weeks beside each other.
+fn year_grid(x: Past, mut v: ui.View<Msg>, room: f32, p: Pal) {
+    let first = core.year_start(x.year)
+    let days = core.year_start(x.year + 1) - first
+    let monday = first - core.weekday(first)
+    let weeks = ((first + days - 1 - monday) / 7 + 1).to_u64()
+    let cells = x.cells(first, days.to_u64())
+    let left = LABEL_W * p.z
+    let pitch = smaller((room - left) / weeks.to_f32(), 20.0 * p.z)
+    let size = pitch * 0.8
+    let names: [str; 7] = ["Mon", "", "Wed", "", "Fri", "", "Sun"]
+    v.col("year", ui.Box { gap: 6.0 }) { mut v =>
+        stepper(mut v, p, "${x.year}", "year", core.year_of(x.days[0].day) < x.year, core.year_of(x.days[x.days.len() - 1].day) > x.year, .Past(.Year(x.year - 1)), .Past(.Year(x.year + 1)))
+        v.row("m", ui.Box {}) { mut v =>
+            let at: u64 = 0
+            v.rect("l", ui.Box { w: .Fixed { pt: left }, h: .Fixed { pt: 1.0 } })
+            for m in 0..12u64 {
+                let next = if m == 11 { weeks } else { ((core.month_start(core.month_at(first) + m.to_i64() + 1) - monday) / 7).to_u64() }
+                cell(mut v, p, "m$m", core.month_name(m + 1)[0..3], .Fixed { pt: (next - at).to_f32() * pitch }, 12.0, ui.FACE_REGULAR, p.dim, false)
+                at = next
+            }
+        }
+        v.col("grid", ui.Box { w: .Fixed { pt: left + pitch * weeks.to_f32() }, h: .Fixed { pt: pitch * 7.0 } }) { mut v =>
+            v.describe_label("The days of ${x.year}. The list below has the same days with a box to tick.")
+            v.on_drag { e =>
+                let a = day_under(e.start_x - e.rect.x - left, e.start_y - e.rect.y, pitch, weeks, monday, first, days)
+                let b = day_under(e.x - e.rect.x - left, e.y - e.rect.y, pitch, weeks, monday, first, days)
+                if e.kind is .Cancel { .Some(Msg.Nothing) } else { .Some(Msg.Past(.Sweep { from: a, to: b, done: e.kind is .End })) }
+            }
+            for d in 0..7u64 {
+                v.row("d$d", ui.Box { h: .Fixed { pt: pitch }, align: .Center }) { mut v =>
+                    cell(mut v, p, "n", names[d], .Fixed { pt: left }, 11.5, ui.FACE_REGULAR, p.faint, false)
+                    for k in 0..weeks {
+                        let day = monday + (k * 7 + d).to_i64()
+                        let is: Option<Cell> = if day < first || day >= first + days { .None } else { .Some(cells[(day - first).to_u64()]) }
+                        v.row("k$k", ui.Box { w: .Fixed { pt: pitch }, h: .Fixed { pt: size } }) { mut v =>
+                            if is is .Some(c) {
+                                let under = x.sweep is .Some(q) && day >= std.num.min(q.0, q.1) && day <= std.num.max(q.0, q.1)
+                                let edge = if under { p.text } else if c == .Out { p.ice } else { ui.Color.clear() }
+                                let st = v.style(ui.Style { bg: .Some(c.ink(p)), radius: 3.0, border_w: 1.0, border: .Some(edge) })
+                                v.rect("b", ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keys(mut v, p, false)
+}
+
+/// The day at a place in the year's grid. A place outside gives the nearest day of the year.
+fn day_under(x: f32, y: f32, pitch: f32, weeks: u64, monday: i64, first: i64, days: i64) -> i64 {
+    let k = std.num.min(if x > 0.0 { (x / pitch).to_i64() } else { 0 }, weeks.to_i64() - 1)
+    let d = std.num.min(if y > 0.0 { (y / pitch).to_i64() } else { 0 }, 6)
+    std.num.max(first, std.num.min(monday + k * 7 + d, first + days - 1))
+}
+
+/// A name between two arrows.
+priv fn stepper(mut v: ui.View<Msg>, p: Pal, label: str, what: str, before: bool, after: bool, move back: Msg, move on: Msg) {
+    v.row("step", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        arrow(mut v, p, "b", "The $what before", "chevron.left", before, move back)
+        say(mut v, p, "t", label, 15.0, ui.FACE_SEMIBOLD, p.text)
+        arrow(mut v, p, "a", "The next $what", "chevron.right", after, move on)
+    }
+}
+
+/// One month with days large enough for a finger.
+fn month_grid(x: Past, mut v: ui.View<Msg>, room: f32, p: Pal) {
+    let first = core.month_start(x.month)
+    let days = core.month_start(x.month + 1) - first
+    let lead = core.weekday(first)
+    let cells = x.cells(first, days.to_u64())
+    let gap: f32 = 5.0
+    let cw = (room - gap * 6.0) / 7.0
+    let names: [str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    keys(mut v, p, true)
+    v.col("month", ui.Box { gap }) { mut v =>
+        stepper(mut v, p, month_label(x.month), "month", core.month_at(x.days[0].day) < x.month, core.month_at(x.days[x.days.len() - 1].day) > x.month, .Past(.Month(x.month - 1)), .Past(.Month(x.month + 1)))
+        v.row("names", ui.Box { gap }) { mut v => for i in 0..7u64 { cell(mut v, p, "n$i", names[i], .Fixed { pt: cw }, 12.0, ui.FACE_REGULAR, p.dim, false) } }
+        for r in 0..6i64 {
+            if r * 7 >= lead + days { continue }
+            v.row("w$r", ui.Box { gap }) { mut v =>
+                for d in 0..7i64 {
+                    let at = r * 7 + d - lead
+                    if at < 0 || at >= days { v.rect("x$d", ui.Box { w: .Fixed { pt: cw }, h: p.px(38.0) }); continue }
+                    let c = cells[at.to_u64()]
+                    let st = v.style(ui.Style { radius: 5.0, bg: .Some(c.ink(p)), border_w: 1.0, border: .Some(if c == .Out { p.ice } else { ui.Color.clear() }), pressed_border: .Some(p.text) })
+                    v.row("d$d", ui.Box { w: .Fixed { pt: cw }, h: p.px(38.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                        if c is .In | .Out {
+                            v.on_click(.Past(.Turn(first + at)))
+                            v.describe_switch(c == .In)
+                            v.describe_label(core.weekday_of((first + at) * core.DAY_MS))
+                        }
+                        say(mut v, p, "t", "${at + 1}", 15.0, NUM, match c { .Empty => p.faint, .In => p.bg, _ => p.text })
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn month_label(month: i64) -> str { "${core.month_name((month % 12 + 1).to_u64())} ${1970 + month / 12}" }
+
+/// From when to when, with the day of the end when it is another one.
+fn PastDay.when(d: PastDay) -> str {
+    let over = core.day_number(d.time.stop) != core.day_number(d.time.start)
+    "${core.time_of(d.time.start)} to ${if over { core.day_of(core.iso(d.time.stop)) } else { core.time_of(d.time.stop) }}"
+}
+
+/// The days one can build, the newest first, each with a box to tick.
+fn day_list(x: Past, mut v: ui.View<Msg>, w: f32, p: Pal, narrow: bool) {
+    let list: Vec<u64> = []
+    for i in 0..x.days.len() { if !x.days[i].saved && (if narrow { core.month_at(x.days[i].day) == x.month } else { core.year_of(x.days[i].day) == x.year }) { list.push(i) } }
+    let label = if narrow { month_label(x.month) } else { "${x.year}" }
+    v.col("days", ui.Box { w: .Fixed { pt: w }, gap: 0.0 }) { mut v =>
+        v.row("h", ui.Box { gap: 6.0, align: .Center, h: p.px(34.0) }) { mut v =>
+            cell(mut v, p, "t", if list.is_empty() { "Nothing left to build in $label" } else { "Days in $label" }, .Fill, 15.0, ui.FACE_SEMIBOLD, p.text, false)
+            if !list.is_empty() {
+                link_btn(mut v, p, "a", "Pick all", .Past(.All(true)))
+                link_btn(mut v, p, "n", "Pick none", .Past(.All(false)))
+            }
+        }
+        for k in 0..list.len() {
+            let d = x.days[list[list.len() - 1 - k]]
+            let on_it = x.takes(d)
+            rule(mut v, p, "l$k")
+            v.row("d$k", ui.Box { min_h: 44.0 * p.z, gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+                check(mut v, p, "c", "Build ${core.weekday_of(d.day * core.DAY_MS)}", on_it, .Past(.Turn(d.day)))
+                cell(mut v, p, "a", core.weekday_of(d.day * core.DAY_MS), p.px(110.0), 14.0, ui.FACE_SEMIBOLD, if on_it { p.text } else { p.dim }, false)
+                v.col("x", ui.Box { gap: 1.0 }) { mut v =>
+                    say(mut v, p, "b", "${d.when()}, ${core.some_of(d.pilots, "pilot")}", 13.0, ui.FACE_REGULAR, p.dim)
+                    if !d.note.is_empty() { say(mut v, p, "n", d.note, 12.0, ui.FACE_REGULAR, p.faint) }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,149 @@
+/// Several sessions beside each other, and all of them together.
+namespace evedashboard
+
+/// The ticked sessions with their totals together, and the best rate among them.
+struct Picked { rows: Vec<u64>, sum: reporting.Total, best: f64 }
+
+fn State.picked_sum(s: State) -> Picked {
+    let rows = s.picked()
+    let best = 0.0
+    for i in rows { let r = s.sessions[i].rate(); if r > best { best = r } }
+    Picked { sum: reporting.together([s.sessions[i].total.clone() for i in rows]), rows: move rows, best }
+}
+
+fn share(rate: f64, best: f64) -> f32 { if best > 0.0 { (rate / best).to_f32() } else { 0.0 } }
+
+fn compare(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, own: bool) {
+    let q = s.picked_sum()
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("x", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, p, "a", "${q.rows.len()} sessions", 24.0, NUM_BOLD, p.text)
+            say(mut v, p, "b", "Tick sessions on the left to add or remove them", 13.0, ui.FACE_REGULAR, p.dim)
+        }
+        pop_btn(mut v, p, .Sessions, own)
+        btn(mut v, p, "co", "Combine into one", false, .Desk(.Consider(.Combine)))
+        btn(mut v, p, "se", "Sell hauls", false, .Sell(true))
+    }
+    let tight = w < TIGHT * p.z
+    if tight { big_isk(mut v, p, q.sum.worth.isk, "ISK together") }
+    v.row("figs", ui.Box { w: .Hug, gap: 28.0, align: .Baseline }) { mut v =>
+        if !tight { big_isk(mut v, p, q.sum.worth.isk, "ISK together") }
+        figure(mut v, p, "h", core.glance(core.per_hour(q.sum.worth.isk, q.sum.secs)), "ISK/h average")
+        figure(mut v, p, "r", core.glance(q.sum.mined.m3), "m³")
+        figure(mut v, p, "v", core.dur(whole_secs(q.sum.secs)), "")
+    }
+    let sizes: [f32; 5] = [72.0, 48.0, 60.0, 52.0, 72.0]
+    let heads: [str; 5] = ["Total ISK", "m³/s", "m³", "Crits", "Time"]
+    let tw = smaller(w, COMPARE_MOST * p.z)
+    let bar_w = tw - (304.0 + 80.0) * p.z
+    v.col("tab", ui.Box { w: .Fixed { pt: tw }, gap: 0.0 }) { mut v =>
+        v.row("h", ui.Box { h: p.px(28.0), gap: 16.0 * p.z, align: .Center }) { mut v =>
+            cell(mut v, p, "a", "ISK per hour", .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+            for i in 0..5u64 { cell(mut v, p, "h$i", heads[i], p.px(sizes[i]), 12.0, ui.FACE_REGULAR, p.dim, true) }
+        }
+        for i in q.rows {
+            let r = s.sessions[i]
+            let rate = r.rate()
+            let top = rate == q.best && rate > 0.0
+            rule(mut v, p, "l$i")
+            v.row("o$i", ui.Box { h: p.px(62.0), gap: 16.0 * p.z, align: .Center }) { mut v =>
+                v.col("x", ui.Box { gap: 7.0 }) { mut v =>
+                    v.row("n", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        cell(mut v, p, "v", core.glance(rate), p.px(64.0), 19.0, NUM_BOLD, if top { p.good } else { p.text }, false)
+                        cell(mut v, p, "s", r.name, .Fill, 13.5, ui.FACE_REGULAR, p.text, false)
+                    }
+                    meter(mut v, "b", bar_w, 5.0, share(rate, q.best), if top { p.good } else { p.ice }, p.line)
+                }
+                let texts: [str; 5] = [core.glance(r.total.worth.isk), core.amount(core.per_second(r.total.mined.m3, r.total.secs)), core.glance(r.total.mined.m3), "${core.one_dec(r.total.mined.crit_chance() * 100.0)}%", core.dur(whole_secs(r.total.secs))]
+                for k in 0..5u64 { cell(mut v, p, "c$k", texts[k], p.px(sizes[k]), 15.0, NUM, if k < 2 { p.text } else { p.dim }, true) }
+            }
+        }
+    }
+    sum_materials(s, q.sum, mut v, w, p)
+}
+
+/// One block for each session, for a window without room for a table.
+fn compare_narrow(s: State, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let q = s.picked_sum()
+    v.row("t", ui.Box { align: .Baseline, gap: 7.0 }) { mut v =>
+        cell(mut v, p, "a", "${q.rows.len()} sessions", .Fill, 24.0, NUM_BOLD, p.text, false)
+        say(mut v, p, "b", core.glance(q.sum.worth.isk), 20.0, NUM, p.good)
+        say(mut v, p, "c", "ISK together", 12.5, ui.FACE_REGULAR, p.dim)
+    }
+    for i in q.rows {
+        let r = s.sessions[i]
+        let rate = r.rate()
+        let top = rate == q.best && rate > 0.0
+        rule(mut v, p, "l$i")
+        v.col("s$i", ui.Box { gap: 7.0 }) { mut v =>
+            say(mut v, p, "n", r.name, 14.0, ui.FACE_SEMIBOLD, p.text)
+            v.row("r", ui.Box { gap: 7.0, align: .Baseline }) { mut v =>
+                say(mut v, p, "a", core.glance(rate), 26.0, NUM_BOLD, if top { p.good } else { p.text })
+                say(mut v, p, "b", if top { "ISK/h, best" } else { "ISK/h" }, 12.5, ui.FACE_REGULAR, p.dim)
+            }
+            meter(mut v, "bar", w, 5.0, share(rate, q.best), if top { p.good } else { p.ice }, p.line)
+            v.row("f", ui.Box { w: .Hug, gap: 16.0, align: .Baseline }) { mut v =>
+                figure(mut v, p, "i", core.glance(r.total.worth.isk), "ISK")
+                figure(mut v, p, "m", core.amount(core.per_second(r.total.mined.m3, r.total.secs)), "m³/s")
+                figure(mut v, p, "t", core.dur(whole_secs(r.total.secs)), "")
+            }
+        }
+    }
+    v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+        btn(mut v, p, "se", "Sell hauls", false, .Sell(true))
+        btn(mut v, p, "co", "Combine into one", false, .Desk(.Consider(.Combine)))
+    }
+}
+
+/// The widest the table gets, at normal text size. Its bars need more room than names alone.
+const COMPARE_MOST: f32 = 1000.0
+
+/// The materials of several sessions, the most valuable first.
+fn sum_materials(s: State, t: reporting.Total, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let list = t.worth.refined.clone()
+    list.sort_by { a, b => if a.isk == b.isk { b.units.cmp(a.units) } else if a.isk > b.isk { .Less } else { .Greater } }
+    materials(refined_title(s), list, t.worth.isk, mut v, p.table(w), p)
+}
+
+fn all_time(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, own: bool) {
+    let small = w < 560.0 * p.z
+    let t = s.desk.all
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, p, "a", "All time", 24.0, NUM_BOLD, p.text)
+            let since = if s.desk.since > 0 { " since ${core.date_of(s.desk.since)}" } else { "" }
+            say(mut v, p, "b", "${core.some_of(s.desk.count, "session")}$since${if s.desk.left > 0 { ", reading ${s.desk.left} more" } else { "" }}", 13.0, ui.FACE_REGULAR, p.dim)
+        }
+        if !small { pop_btn(mut v, p, .Sessions, own) }
+    }
+    v.row("figs", ui.Box { w: .Hug, gap: 28.0, align: .Baseline }) { mut v =>
+        big_isk(mut v, p, t.worth.isk, "ISK")
+        figure(mut v, p, "h", "${core.commas(whole_secs(t.secs) / 3600)}h", "mined")
+        if !small { figure(mut v, p, "r", core.glance(core.per_hour(t.worth.isk, t.secs)), "ISK/h") }
+    }
+    if !s.desk.months.is_empty() { month_bars(s.desk.months, mut v, w, p, small) }
+    sum_materials(s, t, mut v, w, p)
+}
+
+fn month_bars(list: [reporting.Month], mut v: ui.View<Msg>, w: f32, p: Pal, small: bool) {
+    let top = 1.0
+    for m in list { if m.isk > top { top = m.isk } }
+    v.col("months", ui.Box { gap: 8.0 }) { mut v =>
+        say(mut v, p, "t", "ISK per month", 12.0, ui.FACE_REGULAR, p.dim)
+        let gap: f32 = if small { 5.0 } else { 10.0 }
+        let bw = (w - gap * (list.len() - 1).to_f32()) / list.len().to_f32()
+        v.row("bars", ui.Box { h: p.px(170.0), gap, align: .End }) { mut v =>
+            for i in 0..list.len() {
+                let m = list[i]
+                let st = v.style(ui.Style { bg: .Some(if m.isk == top { p.good } else { p.ice }), radius: 3.0 })
+                let name = core.month_name(m.month.to_u64())
+                v.col("m$i", ui.Box { w: .Fixed { pt: bw }, gap: 5.0 }) { mut v =>
+                    if !small { cell(mut v, p, "v", if m.isk > 0.0 { core.glance(m.isk) } else { "" }, .Fill, 12.0, NUM, p.dim, false) }
+                    let tall = (m.isk / top).to_f32() * 122.0
+                    v.rect("b", ui.Box { w: .Fill, h: p.px(if tall < 1.0 { 1.0 } else { tall }), style: st })
+                    cell(mut v, p, "n", if small { name[0..1] } else { name[0..3] }, .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+                }
+            }
+        }
+    }
+}

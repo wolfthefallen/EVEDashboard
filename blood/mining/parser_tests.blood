@@ -1,0 +1,100 @@
+namespace mining
+
+const TICK_LINE: str = "[ 2026.04.28 23:41:45 ] (mining) <color=0x77ffffff>You mined <font size=12><color=#ff8dc169>32<color=0x77ffffff><font size=10> units of <color=0xffffffff><font size=12>Nocxite III-Grade"
+const CRIT_LINE: str = "[ 2026.04.28 23:44:01 ] (mining) <color=#fff0ff45>Critical mining success!<color=0x77ffffff><font size=10> You mined an additional <color=#fff0ff45><font size=12>291<color=0x77ffffff><font size=10> units of <color=0xffffffff><font size=12>Nocxite III-Grade"
+const RESIDUE_LINE: str = "[ 2026.04.28 23:41:45 ] (mining) <color=0x77ffffff>Additional <font size=12><color=#ffff454b>32<color=0x77ffffff><font size=10> units depleted from asteroid as residue"
+
+/// An event in one line, so a test can compare all of it at once.
+fn shown(line: str) -> str {
+    match read_line(std.bytes.of_str(line), 90863271) {
+        .Other => "-"
+        .Absurd => "absurd"
+        .Event(e) => "${core.kind_text(e.kind)} ${core.iso(e.at)} ${e.pilot} ${e.units} '${e.ore}'"
+    }
+}
+
+test "a tick" { assert shown(TICK_LINE) == "Tick 2026-04-28T23:41:45.000Z 90863271 32 'Nocxite III-Grade'" }
+
+test "a crit is not a tick" { assert shown(CRIT_LINE) == "Crit 2026-04-28T23:44:01.000Z 90863271 291 'Nocxite III-Grade'" }
+
+test "residue names no ore" { assert shown(RESIDUE_LINE) == "Residue 2026-04-28T23:41:45.000Z 90863271 32 ''" }
+
+test "other lines are nothing" {
+    assert shown("[ 2026.04.28 21:20:57 ] (None) Jumping from Walvalin to Otsela") == "-"
+    assert shown("[ 2026.04.28 21:17:15 ] (hint) Attempting to join a channel") == "-"
+    assert shown("[ 2026.04.24 21:14:04 ] (notify) Trade with Jenn Fallen completed.") == "-"
+    assert shown("[ 2026.04.28 23:41:45 ] (combat) You mined some attacker for 32 damage") == "-"
+    assert shown(TICK_LINE.replace("(mining)", "(notify)")) == "-"
+    assert shown(TICK_LINE.replace("(mining)", "(Mining)")) == "-"
+    assert shown("") == "-"
+}
+
+test "a line without a real time is nothing" {
+    let when = "[ 2026.04.28 23:41:45 ]"
+    assert shown(TICK_LINE.replace(when, "[xxxxxx]")) == "-"
+    assert shown(TICK_LINE.replace(when, "[ 2026.13.28 23:41:45 ]")) == "-"
+    assert shown(TICK_LINE.replace(when, "[ 2026.04.31 23:41:45 ]")) == "-"
+    assert shown(TICK_LINE.replace(when, "[ 2026.04.28 24:41:45 ]")) == "-"
+    assert shown(TICK_LINE.replace(when, "[ 2026.04.28  23:41:45 ]")) == "-"
+    assert shown(TICK_LINE.replace(when, " $when")) == "-"
+    assert shown(TICK_LINE.replace(when, "[2025.01.01 00:00:00]")) == "Tick 2025-01-01T00:00:00.000Z 90863271 32 'Nocxite III-Grade'"
+}
+
+test "blanks around the name go, everything else in it stays" {
+    assert shown(TICK_LINE.replace("Nocxite III-Grade", "Veldspar   ")).ends_with(" 'Veldspar'")
+    assert shown(TICK_LINE.replace("Nocxite III-Grade", "Veldspar<br>more")).ends_with(" 'Veldspar'")
+    assert shown(TICK_LINE.replace("Nocxite III-Grade", "")) == "-"
+}
+
+test "the wording may come in any letter case" {
+    assert shown(TICK_LINE.replace("You mined <font", "YOU MINED <FONT")).starts_with("Tick ")
+    assert shown(RESIDUE_LINE.replace("depleted", "DEPLETED")).starts_with("Residue ")
+}
+
+test "a line cut anywhere is nothing and stops nothing" {
+    for whole in [TICK_LINE, CRIT_LINE, RESIDUE_LINE] {
+        for n in 0..whole.len() {
+            let cut = shown(whole[..n])
+            assert cut == "-" || whole != RESIDUE_LINE && cut.contains("'N")
+        }
+    }
+}
+
+test "a number too large for any hold is reported, leading zeros are not" {
+    assert shown(TICK_LINE.replace(">32<", ">99999999999999999999<")) == "absurd"
+    assert shown(RESIDUE_LINE.replace(">32<", ">99999999999999999999<")) == "absurd"
+    assert shown(TICK_LINE.replace(">32<", ">032<")) == shown(TICK_LINE)
+    assert shown(TICK_LINE.replace(">32<", "><")) == "-"
+}
+
+fn event(line: str) -> core.MiningEvent {
+    match read_line(std.bytes.of_str(line), 1) {
+        .Event(e) => e.clone()
+        _ => core.MiningEvent { kind: .Residue, at: 0, pilot: 0, ore: "no event", type_id: .None, units: 0 }
+    }
+}
+
+test "an ore gets its type id in any letter case, an unknown one a single warning" {
+    provide { core.KeepLog } {
+        let known = core.GameData.new()
+        known.add_ore(core.Product { type_id: 82018, name: "Nocxite III-Grade", volume: 10.0, portion: 100 })
+        known.add_ore(core.Product { type_id: 0, name: "#System", volume: 0.0, portion: 1 })
+        let names = OreNames.new(move known)
+        let known = event(TICK_LINE.replace("Nocxite III-Grade", "NOCXITE iii-grade"))
+        names.name(mut known)
+        assert known.type_id == .Some(82018)
+        let zero = event(TICK_LINE.replace("Nocxite III-Grade", "#System"))
+        names.name(mut zero)
+        assert zero.type_id == .Some(0)
+        for ore in ["Mystery Ore", "mystery ore", "Other Ore"] {
+            let e = event(TICK_LINE.replace("Nocxite III-Grade", ore))
+            names.name(mut e)
+            assert e.type_id is .None && e.units == 32
+        }
+        let r = event(RESIDUE_LINE)
+        names.name(mut r)
+        assert r.type_id is .None
+        let lines = core.LogKept.lines()
+        assert lines.len() == 2 && lines[0].contains("Mystery Ore") && lines[1].contains("Other Ore")
+    }
+}

@@ -1,0 +1,19 @@
+namespace evedashboard
+
+test "the first folder gets the new name once, and only when that is free" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path().clone()
+        let first = std.path.join(at, FIRST_FOLDER)
+        let now = std.path.join(at, OLD_FOLDER)
+        assert data_folder(at, OLD_FOLDER) == now && !std.sys.Fs.exists(now)?
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.write(std.path.join(first, "session.sqlite"), std.bytes.of_str("mine"))?
+        assert data_folder(at, "somewhere else") == std.path.join(at, "somewhere else") && std.sys.Fs.exists(first)?
+        assert data_folder(at, OLD_FOLDER) == now
+        assert std.sys.Fs.read_text(std.path.join(now, "session.sqlite"))? == "mine" && !std.sys.Fs.exists(first)?
+        std.sys.Fs.make_dir_all(first)?
+        assert data_folder(at, OLD_FOLDER) == now && std.sys.Fs.exists(first)?
+    }
+}

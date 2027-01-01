@@ -1,0 +1,156 @@
+/// Sessions out of old gamelogs: the task that reads all of them and plans the days. It keeps what it read
+/// until the page is left, and never touches the store: that gives it what is saved and takes what is made.
+namespace evedashboard
+
+/// What the user wants made: these days, each as a session of its own or all as one, and whether what is
+/// saved from the same days goes into it.
+@derive(Eq)
+struct Picks { days: Vec<i64>, each: bool, merge: bool }
+
+/// What the store task asks of the one that reads.
+enum PastAsk {
+    /// Reads every gamelog in this folder.
+    Read(str)
+    Plan { saved: Vec<core.SavedSpan>, idle_minutes: i64, merge: bool }
+    Build { saved: Vec<core.SavedSpan>, idle_minutes: i64, picks: Picks }
+    /// The store is done with the last session.
+    Went
+    /// No more sessions after the one that is being made.
+    Stop
+    /// Forgets what was read.
+    Close
+    Quit
+}
+
+/// A day with mining in the gamelogs. What is saved of it already is not built again.
+@derive(Eq)
+struct PastDay {
+    day: i64
+    saved: bool = false
+    time: core.Span = core.Span { start: 0, stop: 0 }
+    pilots: u64 = 0
+    /// What happens to sessions of the same day, or empty.
+    note: str = ""
+}
+
+enum PastNews {
+    /// How many gamelogs are read, and of how many.
+    Reading(u64, u64)
+    Read
+    Days(Vec<PastDay>)
+    /// How many sessions are made, and of how many.
+    Building(u64, u64)
+    Built(PastResult)
+}
+
+/// What came of building. `failed` says for each session that was not made why.
+@derive(Eq)
+struct PastResult { made: u64 = 0, rows: u64 = 0, of: u64 = 0, failed: Vec<str> = [], stopped: bool = false }
+
+/// What the task has read.
+struct Library {
+    /// In time order.
+    events: Vec<core.MiningEvent> = []
+    names: Map<i64, str> = Map.new()
+    until: i64 = 0
+}
+
+/// Reads and plans until told to quit. A newer wish ends the reading.
+fn past_task(dir: str, asks: std.sync.Channel<PastAsk>, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let lib = Library {}
+    loop {
+        match move (try asks.recv()) {
+            .Err(_) => return
+            .Ok(a) => match move a {
+                .Quit => return
+                .Close => lib = Library {}
+                .Went | .Stop => ()
+                .Read(folder) => { lib = Library {}; if lib.read(dir, folder, asks, news) { tell(news, .Past(.Read)) } }
+                .Plan { saved, idle_minutes, merge } => {
+                    let plans = lib.plan(saved, idle_minutes, merge)
+                    tell(news, .Past(.Days(days_from(plans, lib.events))))
+                }
+                .Build { saved, idle_minutes, picks } => if !lib.build(saved, idle_minutes, picks, asks, orders, news) { return }
+            }
+        }
+    }
+}
+
+/// Reads every gamelog. False when something else was wanted before the end.
+fn Library.read(mut lib: Library, dir: str, folder: str, asks: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let game = read_game(dir) catch { x => { std.Log.error("The game data cannot be read: ${why(x)}"); core.GameData.new() } }
+    let all = core.Span { start: 0, stop: wall_ms() + core.DAY_MS }
+    let logs = mining.past_logs(folder, all)
+    let ores = mining.OreNames.new(move game)
+    for i in 0..logs.len() {
+        if i % 20 == 0 { tell(news, .Past(.Reading(i, logs.len()))) }
+        if asks.len() > 0 { return false }
+        let found: Vec<core.MiningEvent> = []
+        mining.read_past(logs[i], all, mut ores, mut found)
+        lib.keep(found)
+    }
+    lib.events.sort_by { a, b => a.at.cmp(b.at) }
+    lib.names = mining.names_in(logs)
+    lib.until = all.stop
+    std.Log.info("Read ${logs.len()} gamelogs with ${lib.events.len()} mining lines.")
+    true
+}
+
+/// Adds lines, but none of ore the game data does not know: nobody records that, so a day with nothing else would
+/// make an empty session.
+fn Library.keep(mut lib: Library, found: [core.MiningEvent]) {
+    for e in found {
+        if core.is_ore(e.kind) && e.type_id is .None { continue }
+        // With millions of lines the names would take most of the room, and the type says the same.
+        lib.events.push(core.MiningEvent { kind: e.kind, at: e.at, pilot: e.pilot, ore: "", type_id: e.type_id, units: e.units })
+    }
+}
+
+fn Library.plan(lib: Library, saved: [core.SavedSpan], idle_minutes: i64, merge: bool) -> core.DayPlans {
+    core.plan_days(lib.events, saved, core.last_roles(saved), lib.names, core.Span { start: 0, stop: lib.until }, idle_minutes * core.MINUTE_MS, merge)
+}
+
+/// The days as the page shows them, the earliest first.
+fn days_from(p: core.DayPlans, events: [core.MiningEvent]) -> Vec<PastDay> {
+    let out: Vec<PastDay> = []
+    for d in p.plans {
+        if !d.adds(events) { out.push(PastDay { day: d.day, saved: true }); continue }
+        let with: Vec<str> = []
+        for s in d.merge { with.push("'${s.name}'") }
+        let note = if with.is_empty() { "" } else { "together with ${std.text.join(with, ", ")}" }
+        if with.is_empty() && !d.exclusions.is_empty() { note = "without what is saved already" }
+        out.push(PastDay { day: d.day, time: d.window, pilots: d.roster.len(), note: move note })
+    }
+    // A day without any ore is no mining day.
+    for x in p.skipped { if x.owned { out.push(PastDay { day: x.day, saved: true }) } }
+    out.sort_by { a, b => a.day.cmp(b.day) }
+    move out
+}
+
+/// Sends the sessions to the store one by one, so that recording goes on in between, and one that fails does
+/// not keep the others. False when the program ends.
+fn Library.build(lib: Library, saved: [core.SavedSpan], idle_minutes: i64, picks: Picks, asks: std.sync.Channel<PastAsk>, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> bool {
+    let plans = lib.plan(saved, idle_minutes, picks.merge)
+    let list = plans.plans.filter { d => picks.days.contains(d.day) && d.adds(lib.events) }
+    let of = if picks.each { list.len() } else if list.is_empty() { 0 } else { 1 }
+    let stopped = false
+    for i in 0..of {
+        if stopped { break }
+        tell(news, .Past(.Building(i, of)))
+        let r = if picks.each { sessionio.day_request(list[i], lib.events, idle_minutes) } else { sessionio.joined_request(list, lib.events, idle_minutes) }
+        let _ = orders.send(.Work(.Make(move r)))
+        loop {
+            match move (try asks.recv()) {
+                .Err(_) => return false
+                .Ok(a) => match a {
+                    .Quit => return false
+                    .Went => break
+                    .Stop | .Close => stopped = true
+                    _ => ()
+                }
+            }
+        }
+    }
+    let _ = orders.send(.Work(.MadeAll { of, stopped }))
+    true
+}

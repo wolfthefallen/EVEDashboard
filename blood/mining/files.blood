@@ -1,0 +1,150 @@
+/// EVE's gamelog files. The client makes one for every login, named
+/// `yyyyMMdd_HHmmss_<character id>.txt` after its UTC start.
+namespace mining
+
+/// One gamelog.
+pub struct LogFile {
+    pub path: str
+    pub name: str
+    pub pilot: i64
+    /// When the client made it.
+    pub started: i64
+    /// False for one in a folder below, such as `old`.
+    pub top: bool
+}
+
+/// A pilot found in the gamelog folder.
+pub struct Character {
+    pub id: i64
+    pub name: str
+    /// Their newest gamelog.
+    pub log: LogFile
+}
+
+/// The time and the character id in a gamelog's name, or nothing when it is not a gamelog.
+pub fn name_parts(name: str) -> Option<(i64, i64)> {
+    if !has_log_shape(name) { return .None }
+    let b = std.bytes.of_str(name)
+    let started = core.moment(
+        core.digits(b, 0, 4)?,
+        core.digits(b, 4, 6)?,
+        core.digits(b, 6, 8)?,
+        core.digits(b, 9, 11)?,
+        core.digits(b, 11, 13)?,
+        core.digits(b, 13, 15)?,
+    )?
+    .Some((started, amount(b[16..b.len() - 4])?))
+}
+
+/// True for `dddddddd_dddddd_d....txt`, whatever the digits say.
+fn has_log_shape(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() < 21 || !name.ends_with(".txt") { return false }
+    for i in 0..b.len() - 4 {
+        if (i == 8 || i == 15) != (b[i] == '_') || b[i] != '_' && !std.text.is_ascii_digit(b[i]) { return false }
+    }
+    true
+}
+
+/// The gamelogs in `folder`, by name; with `below`, also those in every folder under it. A name that is
+/// in both is listed once, as the one on top. A folder that cannot be read is a warning.
+pub fn find_logs(folder: str, below: bool) -> Vec<LogFile> needs { std.sys.Fs, std.Log } {
+    let out: Vec<LogFile> = []
+    let seen: Set<str> = Set.new()
+    collect(folder, true, below, mut seen, mut out)
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    move out
+}
+
+priv fn collect(folder: str, top: bool, below: bool, mut seen: Set<str>, mut out: Vec<LogFile>) needs { std.sys.Fs, std.Log } {
+    let entries = std.sys.Fs.list(folder) catch {
+        std.sys.IoError { kind, .. } => {
+            std.Log.warn("The gamelog folder $folder could not be read: ${std.text.show(kind)}")
+            return
+        }
+    }
+    let folders: Vec<str> = []
+    for e in entries {
+        let path = std.path.join(folder, e.name)
+        if e.kind is .Dir {
+            folders.push(move path)
+        } else if name_parts(e.name) is .Some((started, pilot)) && !seen.contains(std.text.lower(e.name)) {
+            let _ = seen.insert(std.text.lower(e.name))
+            out.push(LogFile { path: move path, name: e.name.clone(), pilot, started, top })
+        } else if has_log_shape(e.name) && name_parts(e.name) is .None {
+            std.Log.warn("The gamelog $path was skipped: its name holds no real date and character id.")
+        }
+    }
+    // After the files of this folder, so the copy nearest the top is the one that stays.
+    if below { for f in folders { collect(f, false, below, mut seen, mut out) } }
+}
+
+/// Every pilot with a gamelog in `folder`, each with their newest one, the most recently written first.
+/// A gamelog that names nobody is a warning.
+pub fn find_pilots(folder: str) -> Vec<Character> needs { std.sys.Fs, std.Log } {
+    let logs = find_logs(folder, false)
+    let newest: Map<i64, u64> = Map.new()
+    for i in 0..logs.len() { let _ = newest.insert(logs[i].pilot, i) }
+    let found: Vec<(i64, Character)> = []
+    for i in newest.values() {
+        let log = logs[i]
+        let name = listener(log.path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.Log.warn("The gamelog ${log.path} could not be read: ${std.text.show(kind)}")
+                continue
+            }
+        }
+        let touched = (std.sys.Fs.stat(log.path) catch { std.sys.IoError { .. } => continue }).modified.ns
+        if name is .Some(n) {
+            found.push((touched, Character { id: log.pilot, name: n.clone(), log: log.clone() }))
+        } else {
+            std.Log.warn("The gamelog ${log.path} has no Listener line, so its pilot is not known.")
+        }
+    }
+    found.sort_by { a, b => if a.0 == b.0 { std.text.cmp(std.text.lower(a.1.name), std.text.lower(b.1.name)) } else { b.0.cmp(a.0) } }
+    [f.1.clone() for f in found]
+}
+
+const HEADER_LINES: u64 = 15
+const PIECE: u64 = 262_144
+
+/// The pilot's name from the `Listener:` line at the top of a gamelog.
+pub fn listener(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 4096, mut head)?
+    let count: u64 = 0
+    let name: Option<str> = .None
+    let lines = core.LineSplitter.new()
+    lines.feed(head.view_of()) { line =>
+        count += 1
+        if name is .None && count <= HEADER_LINES { name = listener_in(line) }
+    }
+    if name is .None && count < HEADER_LINES { name = listener_in(lines.rest()) }
+    move name
+}
+
+fn listener_in(line: [u8]) -> Option<str> {
+    let at = blanks(line, 0)
+    if !same(line, at, "Listener:") { return .None }
+    let name = std.text.from_utf8_lossy(line[at + 9..]).trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Reads a finished gamelog from start to end and hands `each` its lines.
+pub fn read_log(path: str, each: [u8] -> () from { each }) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let lines = core.LineSplitter.new()
+    let at: u64 = 0
+    let piece = std.bytes.Bytes.with_capacity(PIECE)
+    loop {
+        piece.clear()
+        let n = std.sys.Fs.read_at(fd, at, PIECE, mut piece)?
+        if n == 0 { break }
+        lines.feed(piece.view_of(), each)
+        at += n
+    }
+    if lines.waiting() > 0 { each(lines.rest()) }
+}

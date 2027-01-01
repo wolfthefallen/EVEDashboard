@@ -1,0 +1,28 @@
+/// Deleting a session for good.
+namespace sessionio
+
+/// What went with a deleted session.
+@derive(Copy, Eq)
+pub struct Removed { pub rows: u64 = 0, pub restored: u64 = 0 }
+
+/// Deletes a session and its rows. The sessions that went into it come back. Prices stay, since those of the past
+/// are averaged from what was kept. A session that is not there deletes nothing.
+///
+/// Its lines are still in the gamelogs, so the store also remembers not to catch up with them again.
+pub fn remove(id: str) -> Removed needs { sql.Db } fails { sql.Error } {
+    sql.tx_with(.Immediate) { tx =>
+        provide { sql.InTx(tx.id()) } {
+            let last = sql"SELECT MAX(at) FROM (SELECT MAX(eve_timestamp) AS at FROM log WHERE session_id = $id UNION ALL SELECT MAX(COALESCE(stop_time, start_time)) FROM session_time WHERE session_id = $id)".scalar<Option<str>>()?
+            let out = Removed { restored: sql"UPDATE session SET archived = 0, merged_into = NULL WHERE merged_into = $id".exec()?.to_u64() }
+            out.rows = sql"DELETE FROM log WHERE session_id = $id".exec()?.to_u64()
+            let _ = sql"DELETE FROM session_pilot WHERE session_id = $id".exec()?
+            let _ = sql"DELETE FROM session_time WHERE session_id = $id".exec()?
+            let _ = sql"DELETE FROM session WHERE session_id = $id".exec()?
+            if store.moment_of(last)? is .Some(at) {
+                let known = store.moment_of(store.read_setting(store.CATCH_UP_AFTER)?)?
+                if at > (known ?? 0) { store.write_setting(store.CATCH_UP_AFTER, core.iso(at))? }
+            }
+            out
+        }
+    }?
+}

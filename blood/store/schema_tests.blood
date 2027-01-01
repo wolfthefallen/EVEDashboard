@@ -1,0 +1,168 @@
+namespace store
+
+/// The tables, then the indexes, that a store has.
+fn made(kind: str) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = $kind AND name NOT LIKE 'sqlite_%' ORDER BY name")?, " ")
+}
+
+fn number(q: str) -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>(q, [])? }
+
+fn text(q: str) -> str needs { sql.Db } fails { sql.Error } { sql.scalar<str>(q, [])? }
+
+fn run(statement: str) needs { sql.Db } fails { sql.Error } { let _ = sql.exec(statement, [])? }
+
+fn refused(statement: str) -> bool needs { sql.Db } {
+    let done = try sql.exec(statement, [])
+    done is .Err(_)
+}
+
+/// A session with one pilot.
+fn add_session(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, 'Test')".exec()?
+    let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES (1, 'Pilot One')".exec()?
+}
+
+test "a new store has every table and index, and can be readied again" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            ensure_schema()?
+            assert made("table")? == "fleet fleet_pilot log market_data market_stations pilot session session_pilot session_time setting"
+            assert made("index")? == "idx_fleet_name idx_fleet_pilot_fleet idx_log_session_pilot idx_log_session_typeid idx_market_data_lookup idx_session_pilot_pilot idx_session_time_session_id"
+            assert read_setting("schema_version")? == .Some("3")
+            ensure_schema()?
+            assert read_setting("schema_version")? == .Some("3")
+            add_session("a")?
+            assert number("SELECT archived FROM session")? == 0
+            assert number("SELECT merged_into IS NULL FROM session")? == 1
+        }
+    }
+}
+
+test "the store refuses rows that make no sense" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            ensure_schema()?
+            add_session("a")?
+            assert refused("INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind) VALUES ('nobody', 1, 'x', 'Tick')")
+            assert refused("INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, role) VALUES ('a', 1, 'x', 'Tick', 'Hauler')")
+            assert refused("INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind) VALUES ('a', 1, 'x', 'Other')")
+            assert refused("INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ('a', 1, 'Hauler')")
+            run("INSERT INTO session_pilot (session_id, pilot_id) VALUES ('a', 1)")?
+            run("INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind) VALUES ('a', 1, 'x', 'Tick')")?
+            assert text("SELECT role FROM session_pilot")? == "Miner" && text("SELECT role FROM log")? == "Miner"
+            for role in ["Miner", "Booster", "Cyno", "Combat"] { run("UPDATE session_pilot SET role = '$role'")? }
+        }
+    }
+}
+
+test "stores from version 1 and 2 get what they lack and keep their data" {
+    provide { std.sys.Host } {
+        for version in ["1", "2"] {
+            provide { sql.sqlite.Memory } {
+                run("CREATE TABLE session (session_id TEXT PRIMARY KEY, name TEXT NOT NULL, notes TEXT)")?
+                run("CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+                run("INSERT INTO session (session_id, name, notes) VALUES ('a', 'Kept', 'a note')")?
+                write_setting("schema_version", version)?
+                ensure_schema()?
+                assert read_setting("schema_version")? == .Some("3")
+                assert text("SELECT name || notes || archived || coalesce(merged_into, '-') FROM session")? == "Kepta note0-"
+                assert made("table")?.contains("fleet fleet_pilot")
+            }
+        }
+    }
+}
+
+const OLD_TABLES: str = """
+    CREATE TABLE session (session_id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, notes TEXT);
+    CREATE TABLE session_time (session_time_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL REFERENCES session(session_id), start_time TEXT NOT NULL, stop_time TEXT, is_pause INTEGER NOT NULL CHECK (is_pause IN (0,1)));
+    CREATE TABLE pilot (pilot_id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE session_pilot (session_id INTEGER NOT NULL REFERENCES session(session_id), pilot_id INTEGER NOT NULL REFERENCES pilot(pilot_id), role TEXT NOT NULL DEFAULT 'Miner', PRIMARY KEY (session_id, pilot_id));
+    CREATE TABLE log (log_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL REFERENCES session(session_id), pilot_id INTEGER NOT NULL REFERENCES pilot(pilot_id), eve_timestamp TEXT NOT NULL, event_kind TEXT NOT NULL, type_id INTEGER, units INTEGER, volume_m3 REAL, role TEXT NOT NULL DEFAULT 'Miner');
+    CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE market_stations (station_id INTEGER PRIMARY KEY, system_name TEXT NOT NULL, station_name TEXT NOT NULL, region_id INTEGER, region_name TEXT);
+    CREATE TABLE market_data (marketdata_id INTEGER PRIMARY KEY AUTOINCREMENT, type_id INTEGER NOT NULL, station_id INTEGER NOT NULL REFERENCES market_stations(station_id), fetched_at TEXT NOT NULL, isk_buy REAL, isk_sell REAL);
+    INSERT INTO market_stations VALUES (60003760, 'Jita', 'IV-4', 10000002, 'The Forge');
+    INSERT INTO pilot VALUES (1, 'Pilot One');
+    """
+
+fn old_session(id: i64, name: str, start: str, stop: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, $name)".exec()?
+    let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, $start, $stop, 0)".exec()?
+}
+
+fn old_price(at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO market_data (type_id, station_id, fetched_at, isk_buy) VALUES (34, 60003760, $at, 5.0)".exec()?
+}
+
+/// Why the upgrade was refused, or empty when it was not.
+fn refusal() -> str needs { sql.Db, std.Log } {
+    replace_number_ids() catch {
+        Refused { reason } => return reason
+        e => return "another failure: ${std.text.show(e)}"
+    }
+    ""
+}
+
+test "numbered sessions get their real id everywhere" {
+    provide { std.sys.Host, core.KeepLog } {
+        provide { sql.sqlite.Memory } {
+            assert !has_number_ids()?
+            sql.exec_script(OLD_TABLES)?
+            old_session(1, "KDG-TA", "2026-05-05T22:10:35.203Z", "2026-05-06T01:35:58.925Z")?
+            run("INSERT INTO session_pilot (session_id, pilot_id) VALUES (1, 1)")?
+            run("INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3) VALUES (1, 1, '2026-05-05T22:11:00.000Z', 'Tick', 34, 100, 10.0)")?
+            assert has_number_ids()?
+            replace_number_ids()?
+            assert !has_number_ids()?
+            ensure_schema()?
+            let id = core.session_id("KDG-TA", "2026-05-05T22:10:35.203Z")
+            for table in ["session", "session_time", "session_pilot", "log"] { assert text("SELECT session_id FROM $table")? == id }
+            assert number("SELECT units FROM log")? == 100
+            assert refused("INSERT INTO session_pilot (session_id, pilot_id) VALUES ('nobody', 1)")
+        }
+    }
+}
+
+test "an old price goes to the one session it was fetched in, and otherwise to none" {
+    provide { std.sys.Host, core.KeepLog } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(OLD_TABLES)?
+            old_session(1, "A", "2026-05-05T22:00:00.000Z", "2026-05-05T23:00:00.000Z")?
+            old_session(2, "B", "2026-05-05T22:30:00.000Z", "2026-05-05T23:30:00.000Z")?
+            // Inside A only, written with seven decimals and an offset; inside both; long after.
+            old_price("2026-05-05T22:15:00.0000000+00:00")?
+            old_price("2026-05-05T22:45:00.000Z")?
+            old_price("2026-05-06T05:00:00.000Z")?
+            // A hair after A ended, so only B can own it.
+            old_price("2026-05-05T23:00:00.0000001+00:00")?
+            replace_number_ids()?
+            let owners = sql.column<str>(sql"SELECT session_id FROM market_data ORDER BY marketdata_id")?
+            assert owners[0] == core.session_id("A", "2026-05-05T22:00:00.000Z")
+            assert owners[1] == core.NO_SESSION && owners[2] == core.NO_SESSION
+            assert owners[3] == core.session_id("B", "2026-05-05T22:30:00.000Z")
+        }
+    }
+}
+
+test "two old sessions that would become one are refused, and the store stays as it was" {
+    provide { std.sys.Host, core.KeepLog } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(OLD_TABLES)?
+            old_session(1, "Dup", "2026-05-05T22:00:00.000Z", "2026-05-05T23:00:00.000Z")?
+            old_session(2, "Dup", "2026-05-05T22:00:00.000Z", "2026-05-05T23:00:00.000Z")?
+            assert refusal().contains("'Dup'")
+            assert has_number_ids()? && number("SELECT count(*) FROM session")? == 2
+            assert !made("table")?.contains("_new")
+        }
+    }
+}
+
+test "an old session without a start time is refused" {
+    provide { std.sys.Host, core.KeepLog } {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script(OLD_TABLES)?
+            run("INSERT INTO session (session_id, name) VALUES (7, 'Empty')")?
+            assert refusal().contains("'Empty'")
+        }
+    }
+}

@@ -1,0 +1,215 @@
+namespace core
+
+const IDLE: i64 = 300_000
+const ALICE: i64 = 1001
+const BOB: i64 = 1002
+
+fn cut(times: [i64], clip: Option<i64>) -> str {
+    let limit: Option<i64> = if clip is .Some(c) { .Some(c * MINUTE_MS) } else { .None }
+    let runs = clusters([t * MINUTE_MS for t in times], IDLE, limit)
+    std.text.join([ "${r.start / MINUTE_MS}-${r.stop / MINUTE_MS}" for r in runs], " ")
+}
+
+test "runs end one idle time after their last ore" {
+    assert cut([], .None) == ""
+    assert cut([10], .None) == "10-15"
+    assert cut([10, 12, 14], .None) == "10-19"
+    assert cut([10, 12, 40, 42], .None) == "10-17 40-47"
+    assert cut([10, 15], .None) == "10-20"
+    assert cut([42, 10, 40, 12], .None) == "10-17 40-47"
+    assert cut([10, 10, 12], .None) == "10-17"
+}
+
+test "a clip shortens the last run only" {
+    assert cut([10, 12], .Some(14)) == "10-14"
+    assert cut([10], .Some(60)) == "10-15"
+    assert cut([10, 40], .Some(42)) == "10-15 40-42"
+}
+
+/// A moment in October 2026.
+fn oct(day: u64, hour: u64, minute: u64) -> i64 { at(2026, 10, day, hour, minute, 0) }
+
+fn tick(pilot: i64, when: i64) -> MiningEvent {
+    MiningEvent { kind: .Tick, at: when, pilot, ore: "Veldspar", type_id: .Some(1230), units: 100 }
+}
+
+fn residue(pilot: i64, when: i64) -> MiningEvent {
+    MiningEvent { kind: .Residue, at: when, pilot, ore: "", type_id: .None, units: 7 }
+}
+
+fn saved(id: str, start: i64, stop: i64, pilots: [Pilot]) -> SavedSpan {
+    SavedSpan { id: id.clone(), name: "Saved $id", time: Span { start, stop }, pilots: [p.clone() for p in pilots] }
+}
+
+/// A plan together with its lines.
+struct Shown { day: i64, window: Span, roster: Vec<Pilot>, merge: Vec<SavedSpan>, exclusions: Vec<Exclusion>, without_ore: Vec<i64>, events: Vec<MiningEvent> }
+struct Shows { plans: Vec<Shown>, skipped: Vec<DaySkip> }
+
+fn plan(events: [MiningEvent], sessions: [SavedSpan], merge: bool) -> Shows { plan_as(events, sessions, Map.new(), merge) }
+
+fn plan_as(events: [MiningEvent], sessions: [SavedSpan], roles: Map<i64, Role>, merge: bool) -> Shows {
+    let names: Map<i64, str> = Map.new()
+    names.insert(ALICE, "Alice")
+    names.insert(BOB, "Bob")
+    let list = [e.clone() for e in events]
+    list.sort_by { a, b => a.at.cmp(b.at) }
+    let found = plan_days(list, sessions, roles, names, Span { start: oct(10, 0, 0), stop: oct(14, 0, 0) }, IDLE, merge)
+    let out = Shows { plans: [], skipped: [DaySkip { day: s.day, reason: s.reason.clone(), owned: s.owned } for s in found.skipped] }
+    for d in found.plans {
+        out.plans.push(Shown {
+            day: d.day, window: d.window, roster: [p.clone() for p in d.roster], merge: [s.clone() for s in d.merge]
+            exclusions: [x.clone() for x in d.exclusions], without_ore: [w for w in d.without_ore], events: d.lines(list)
+        })
+    }
+    move out
+}
+
+fn days(p: Shows) -> str { std.text.join([iso_day(d.day) for d in p.plans], " ") }
+
+fn window(p: Shown) -> str { "${iso(p.window.start)[5..16]} ${iso(p.window.stop)[5..16]}" }
+
+fn miners(p: Shown) -> str { std.text.join([ "${m.name}:${role_text(m.role)}" for m in p.roster], ",") }
+
+fn merged(p: Shown) -> str { std.text.join([s.id.clone() for s in p.merge], ",") }
+
+fn times(p: Shown) -> str {
+    let out: Vec<str> = []
+    for e in p.events {
+        let short: view str = iso(e.at)[8..16]
+        out.push(short.to_owned())
+    }
+    std.text.join(out, " ")
+}
+
+test "one run becomes one session for its day" {
+    let p = plan([tick(ALICE, oct(11, 14, 0)), tick(ALICE, oct(11, 14, 2))], [], false)
+    assert days(p) == "2026-10-11" && p.skipped.len() == 0
+    assert window(p.plans[0]) == "10-11T14:00 10-11T14:07"
+    assert miners(p.plans[0]) == "Alice:Miner"
+}
+
+test "pilots mining the same day share a session" {
+    let p = plan([tick(ALICE, oct(11, 14, 0)), tick(BOB, oct(11, 14, 1)), tick(ALICE, oct(11, 14, 3))], [], false)
+    assert days(p) == "2026-10-11" && miners(p.plans[0]) == "Alice:Miner,Bob:Miner"
+}
+
+test "a run past midnight stays on the day it began" {
+    let p = plan([tick(ALICE, oct(11, 23, 56)), tick(ALICE, oct(11, 23, 58)), tick(ALICE, oct(12, 0, 1))], [], false)
+    assert days(p) == "2026-10-11" && window(p.plans[0]) == "10-11T23:56 10-12T00:06"
+}
+
+test "two runs on one day share a session over both" {
+    let p = plan([tick(ALICE, oct(11, 9, 0)), tick(ALICE, oct(11, 9, 2)), tick(ALICE, oct(11, 20, 0)), tick(ALICE, oct(11, 20, 2))], [], false)
+    assert days(p) == "2026-10-11" && window(p.plans[0]) == "10-11T09:00 10-11T20:07"
+}
+
+test "each day with mining gets its own session, and ore outside the range is ignored" {
+    let p = plan([tick(ALICE, oct(9, 23, 0)), tick(ALICE, oct(13, 14, 0)), tick(ALICE, oct(11, 14, 0)), tick(ALICE, oct(12, 14, 0)), tick(ALICE, oct(14, 1, 0))], [], false)
+    assert days(p) == "2026-10-11 2026-10-12 2026-10-13"
+}
+
+test "a pilot without ore is named but not in the roster" {
+    let p = plan([tick(ALICE, oct(11, 14, 0)), residue(BOB, oct(11, 14, 1))], [], false)
+    assert miners(p.plans[0]) == "Alice:Miner" && p.plans[0].without_ore == [BOB]
+}
+
+test "a day without ore is skipped with a reason" {
+    let p = plan([residue(ALICE, oct(11, 14, 0))], [], false)
+    assert p.plans.len() == 0 && p.skipped.len() == 1
+    assert p.skipped[0].reason == "the logs hold activity but no ore was mined"
+}
+
+test "a pilot takes their last known role" {
+    let roles: Map<i64, Role> = Map.new()
+    roles.insert(ALICE, .Booster)
+    assert miners(plan_as([tick(ALICE, oct(11, 14, 0))], [], roles, false).plans[0]) == "Alice:Booster"
+    assert miners(plan([tick(77, oct(11, 14, 0))], [], false).plans[0]) == "77:Miner"
+}
+
+test "merging folds in a session of the day even when it ended before the untracked mining" {
+    let s = saved("s1", oct(11, 13, 0), oct(11, 13, 30), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0))], [s], true)
+    assert merged(p.plans[0]) == "s1" && p.plans[0].exclusions.len() == 0
+    assert window(p.plans[0]) == "10-11T13:00 10-11T14:05"
+}
+
+test "without merging an overlapping session is excluded instead" {
+    let s = saved("s1", oct(11, 13, 55), oct(11, 14, 2), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0)), tick(ALICE, oct(11, 15, 0))], [s], false)
+    let x = p.plans[0].exclusions
+    assert merged(p.plans[0]) == "" && x.len() == 1 && x[0].pilot == ALICE && x[0].session == "s1"
+}
+
+test "a session that cannot overlap needs no exclusion" {
+    let s = saved("s1", oct(11, 13, 0), oct(11, 13, 30), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0))], [s], false)
+    assert merged(p.plans[0]) == "" && p.plans[0].exclusions.len() == 0 && p.plans[0].events.len() == 1
+}
+
+test "a declined session's own ore is left out and the window follows what is left" {
+    let s = saved("s1", oct(11, 13, 55), oct(11, 14, 30), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0)), tick(ALICE, oct(11, 14, 2)), tick(ALICE, oct(11, 15, 0))], [s], false)
+    assert times(p.plans[0]) == "11T15:00" && window(p.plans[0]) == "10-11T15:00 10-11T15:05"
+}
+
+test "a session across midnight is folded into one day and excluded from the other" {
+    let s = saved("s1", oct(11, 23, 45), oct(12, 0, 35), [who(ALICE, .Miner)])
+    let events = [tick(ALICE, oct(11, 23, 50)), tick(ALICE, oct(11, 23, 52)), tick(ALICE, oct(12, 0, 30)), tick(ALICE, oct(12, 0, 32)), tick(ALICE, oct(12, 0, 50)), tick(ALICE, oct(12, 0, 52))]
+    let p = plan(events, [s], true)
+    assert days(p) == "2026-10-11 2026-10-12"
+    assert merged(p.plans[0]) == "s1" && merged(p.plans[1]) == ""
+    let x = p.plans[1].exclusions
+    assert x.len() == 1 && x[0].session == "s1" && x[0].time.stop == oct(12, 0, 35)
+    assert times(p.plans[1]) == "12T00:50 12T00:52" && window(p.plans[1]) == "10-12T00:50 10-12T00:57"
+}
+
+test "a session both days could claim is folded in once" {
+    let s = saved("s1", oct(11, 23, 50), oct(12, 0, 40), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 23, 50)), tick(ALICE, oct(11, 23, 52)), tick(ALICE, oct(12, 0, 30))], [s], true)
+    assert std.text.join([merged(d) for d in p.plans], "") == "s1"
+}
+
+test "a day that belongs to a declined session is skipped with its name" {
+    let s = saved("s1", oct(11, 13, 0), oct(11, 16, 0), [who(ALICE, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0)), tick(ALICE, oct(11, 14, 2))], [s], false)
+    assert p.plans.len() == 0 && p.skipped.len() == 1
+    assert p.skipped[0].reason == "every pilot's mining that day already belongs to 'Saved s1'"
+}
+
+test "a folded-in session brings its pilots with the role they had there" {
+    let s = saved("s1", oct(11, 13, 0), oct(11, 13, 30), [who(ALICE, .Miner), who(BOB, .Cyno)])
+    let roles: Map<i64, Role> = Map.new()
+    roles.insert(BOB, .Miner)
+    let p = plan_as([tick(ALICE, oct(11, 14, 0))], [s], roles, true)
+    assert miners(p.plans[0]) == "Pilot 1001:Miner,Pilot 1002:Cyno"
+}
+
+test "a saved session sharing no pilot is ignored" {
+    let s = saved("s1", oct(11, 13, 0), oct(11, 16, 0), [who(9999, .Miner)])
+    let p = plan([tick(ALICE, oct(11, 14, 0))], [s], false)
+    assert p.plans[0].exclusions.len() == 0 && p.plans[0].events.len() == 1
+}
+
+test "no events plan nothing" {
+    let p = plan([], [], false)
+    assert p.plans.len() == 0 && p.skipped.len() == 0
+}
+
+test "a session still under way is never folded in, and keeps its ore" {
+    let live = saved("s1", oct(11, 10, 0), oct(11, 12, 0), [Pilot { id: ALICE, name: "Alice" }])
+    live.open = true
+    let p = plan([tick(ALICE, oct(11, 11, 0)), tick(BOB, oct(11, 11, 0))], [live], true)
+    assert p.plans.len() == 1 && merged(p.plans[0]) == "" && p.plans[0].events.len() == 1 && p.plans[0].events[0].pilot == BOB
+}
+
+fn adds(list: [MiningEvent], known: [SavedSpan]) -> bool { plan_days(list, known, Map.new(), Map.new(), Span { start: oct(10, 0, 0), stop: oct(14, 0, 0) }, IDLE, true).plans[0].adds(list) }
+
+test "folding in the only session of a day adds something only when the logs have more" {
+    let whole = saved("s1", oct(11, 10, 0), oct(11, 12, 0), [Pilot { id: ALICE, name: "Alice" }])
+    let same = [tick(ALICE, oct(11, 11, 0))]
+    let later = [tick(ALICE, oct(11, 11, 0)), tick(ALICE, oct(11, 12, 30))]
+    let other = [tick(ALICE, oct(11, 11, 0)), tick(BOB, oct(11, 11, 0))]
+    assert !adds(same, [whole.clone()]) && adds(later, [whole.clone()]) && adds(other, [whole.clone()])
+    // Two sessions of one day become one, which is what was asked for.
+    assert adds(same, [whole.clone(), saved("s2", oct(11, 11, 0), oct(11, 11, 30), [Pilot { id: BOB, name: "Bob" }])])
+}

@@ -1,0 +1,191 @@
+/// One session: what it came to, when it was mined, by whom, and out of what.
+namespace evedashboard
+
+priv fn one_session(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, narrow: bool, own: bool) {
+    let d = s.open
+    let secs = d.secs(s.eve_now())
+    let all = d.stats.pilots.len()
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.col("x", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, p, "a", d.name, 24.0, NUM_BOLD, p.text)
+            say(mut v, p, "b", "${core.date_of(d.start)}, ${core.some_of(all, "pilot")}${archived_note(s, d.id)}", 13.0, ui.FACE_REGULAR, p.dim)
+        }
+        if !narrow {
+            pop_btn(mut v, p, .Sessions, own)
+            btn(mut v, p, "ex", "Export", false, .Ask(.Export))
+            btn(mut v, p, "se", "Sell haul", false, .Sell(false))
+            btn(mut v, p, "de", "Delete", false, .Desk(.Consider(.Delete)))
+        }
+    }
+    let per = core.glance(core.per_hour(d.stats.worth.isk, secs))
+    let rate = core.amount(core.per_second(d.stats.mined.m3, secs))
+    let crits = "${core.one_dec(d.stats.mined.crit_chance() * 100.0)}%"
+    if narrow {
+        big_isk(mut v, p, d.stats.worth.isk, "ISK")
+        v.row("figs", ui.Box { w: .Hug, gap: 18.0, align: .Baseline }) { mut v =>
+            figure(mut v, p, "h", per, "ISK/h")
+            figure(mut v, p, "r", rate, "m³/s")
+            figure(mut v, p, "c", crits, "crits")
+        }
+    } else {
+        let tight = w < TIGHT * p.z
+        if tight { big_isk(mut v, p, d.stats.worth.isk, "ISK") }
+        v.row("figs", ui.Box { w: .Hug, gap: 28.0, align: .Baseline }) { mut v =>
+            if !tight { big_isk(mut v, p, d.stats.worth.isk, "ISK") }
+            figure(mut v, p, "h", per, "ISK/h")
+            figure(mut v, p, "r", rate, "m³/s")
+            figure(mut v, p, "v", core.glance(d.stats.mined.m3), "m³")
+            figure(mut v, p, "c", crits, "crits")
+        }
+    }
+    v.col("time", ui.Box { gap: 6.0 }) { mut v =>
+        strip(d, mut v, w, p)
+        let line = "${core.dur(whole_secs(secs))} mining${if d.paused >= core.MINUTE_MS { ", ${core.dur((d.paused / 1000).to_u64())} paused" } else { "" }}"
+        if narrow { say(mut v, p, "b", "${core.time_of(d.start)} to ${core.time_of(d.stop)}, $line", 12.0, ui.FACE_REGULAR, p.dim) } else {
+            v.row("x", ui.Box {}) { mut v =>
+                say(mut v, p, "a", core.time_of(d.start), 11.5, NUM, p.faint)
+                v.space()
+                say(mut v, p, "b", line, 12.0, ui.FACE_REGULAR, p.dim)
+                v.space()
+                say(mut v, p, "c", core.time_of(d.stop), 11.5, NUM, p.faint)
+            }
+        }
+    }
+    if !std.text.trim(d.notes).is_empty() { say(mut v, p, "notes", d.notes, 13.0, ui.FACE_REGULAR, p.dim) }
+    if narrow || w < 560.0 * p.z {
+        session_tables(s, mut v, w, p, secs)
+        picked_materials(s, mut v, w, p)
+    } else {
+        let half = p.table((w - 32.0) / 2.0)
+        v.row("tables", ui.Box { gap: 32.0 }) { mut v =>
+            session_tables(s, mut v, half, p, secs)
+            picked_materials(s, mut v, half, p)
+        }
+    }
+    if narrow { v.row("acts", ui.Box { gap: 8.0 }) { mut v =>
+        btn(mut v, p, "ex", "Export", false, .Ask(.Export))
+        btn(mut v, p, "se", "Sell haul", false, .Sell(false))
+        btn(mut v, p, "de", "Delete", false, .Desk(.Consider(.Delete)))
+    } }
+}
+
+/// Says it when the session went into a combined one.
+fn archived_note(s: State, id: str) -> str {
+    if s.row_of(id) is .Some(i) { if s.sessions[i].archived { return ", archived" } }
+    ""
+}
+
+/// With less room than this the ISK stands on a line of its own, or it would be cut in two.
+const TIGHT: f32 = 620.0
+
+fn big_isk(mut v: ui.View<Msg>, p: Pal, isk: f64, unit: str) {
+    v.row("m", ui.Box { w: .Hug, gap: 7.0, align: .Baseline }) { mut v =>
+        say(mut v, p, "n", core.glance(isk), 40.0, NUM_BOLD, p.good)
+        say(mut v, p, "u", unit, 13.0, ui.FACE_REGULAR, p.dim)
+    }
+}
+
+/// More pieces than this would only be slivers.
+const STRIP_PIECES: u64 = 60
+
+/// Where in the session somebody mined: from and to, both from 0 to 1. One with very many pauses is cut into
+/// equal pieces, each of which counts as mined when more than half of it was.
+fn mined_parts(list: [core.Stretch], start: i64, stop: i64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if stop <= start { return out }
+    let len = (stop - start).to_f64()
+    let runs: u64 = 0
+    for x in list { if !x.pause { runs += 1 } }
+    if runs < STRIP_PIECES {
+        for x in list { if !x.pause { out.push(((x.start - start).to_f64() / len, ((x.stop ?? stop) - start).to_f64() / len)) } }
+        return out
+    }
+    let step = (stop - start) / STRIP_PIECES.to_i64()
+    for i in 0..STRIP_PIECES {
+        let from = start + step * i.to_i64()
+        if core.active_between(list, from, from + step) * 2 < step { continue }
+        let (a, b) = (i.to_f64() / STRIP_PIECES.to_f64(), (i + 1).to_f64() / STRIP_PIECES.to_f64())
+        let n = out.len()
+        if n > 0 && out[n - 1].1 == a { out[n - 1] = (out[n - 1].0, b) } else { out.push((a, b)) }
+    }
+    move out
+}
+
+/// Mining and paused stretches across the session.
+fn strip(d: Detail, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let parts = mined_parts(d.stretches, d.start, d.stop)
+    let back = v.style(ui.Style { bg: .Some(p.line) })
+    let fore = v.style(ui.Style { bg: .Some(p.good) })
+    v.row("strip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 8.0 }, style: back }) { mut v =>
+        let at: f32 = 0.0
+        for i in 0..parts.len() {
+            let from = parts[i].0.to_f32() * w
+            let wide = (parts[i].1 - parts[i].0).to_f32() * w
+            if wide < 1.5 { wide = 1.5 }
+            v.rect("g$i", ui.Box { w: .Fixed { pt: if from > at { from - at } else { 0.0 } }, h: .Fixed { pt: 8.0 } })
+            v.rect("m$i", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 8.0 }, style: fore })
+            at = if from > at { from + wide } else { at + wide }
+        }
+    }
+}
+
+/// The place of the pilot whose ore is shown alone.
+fn State.alone(s: State) -> Option<u64> {
+    if s.desk.pilot == 0 { return .None }
+    for i in 0..s.open.stats.pilots.len() { if s.open.stats.pilots[i].pilot.id == s.desk.pilot { return .Some(i) } }
+    .None
+}
+
+fn table_head(mut v: ui.View<Msg>, p: Pal, a: str, b: str, c: str) {
+    v.row("h", ui.Box { h: p.px(28.0), gap: 10.0, align: .Center }) { mut v =>
+        cell(mut v, p, "a", a, .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+        cell(mut v, p, "b", b, p.px(64.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+        cell(mut v, p, "c", c, p.px(64.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+    }
+}
+
+/// Ore and pilots, one table above the other. A click on a pilot shows only their ore.
+fn session_tables(s: State, mut v: ui.View<Msg>, w: f32, p: Pal, secs: f64) {
+    let d = s.open
+    let one = s.alone()
+    let ores = if one is .Some(i) { d.ores[i].clone() } else { reporting.sum_ores(d.ores) }
+    v.col("left", ui.Box { w: .Fixed { pt: w }, gap: 18.0 }) { mut v =>
+        v.col("ores", ui.Box { gap: 0.0 }) { mut v =>
+            table_head(mut v, p, if one is .Some(i) { "Ore of ${d.stats.pilots[i].pilot.name}" } else { "Ore" }, "m³", "ISK")
+            for i in 0..ores.len() {
+                let o = ores[i]
+                rule(mut v, p, "l$i")
+                v.row("o$i", ui.Box { h: p.px(34.0), gap: 10.0, align: .Center }) { mut v =>
+                    cell(mut v, p, "a", o.name, .Fill, 13.5, ui.FACE_REGULAR, p.text, false)
+                    cell(mut v, p, "b", core.glance(o.m3), p.px(64.0), 14.0, NUM, p.dim, true)
+                    cell(mut v, p, "c", core.glance(o.isk), p.px(64.0), 14.0, NUM, p.text, true)
+                }
+            }
+        }
+        v.col("pil", ui.Box { gap: 0.0 }) { mut v =>
+            table_head(mut v, p, "Pilot", "m³/s", "ISK")
+            for i in 0..d.stats.pilots.len() {
+                let q = d.stats.pilots[i]
+                rule(mut v, p, "l$i")
+                let st = row_style(mut v, p, s.desk.pilot == q.pilot.id)
+                v.row("o$i", ui.Box { h: p.px(34.0), gap: 10.0, align: .Center, style: st }) { mut v =>
+                    v.on_click(.Desk(.Pilot(q.pilot.id)))
+                    v.describe_label("Only ${q.pilot.name}")
+                    let role = if q.pilot.role is .Miner { "" } else { ", ${core.role_text(q.pilot.role)}" }
+                    cell(mut v, p, "a", "${q.pilot.name}$role", .Fill, 13.5, ui.FACE_REGULAR, p.text, false)
+                    cell(mut v, p, "b", if q.last is .None { "" } else { core.amount(core.per_second(q.mined.m3, secs)) }, p.px(64.0), 14.0, NUM, p.dim, true)
+                    cell(mut v, p, "c", if q.last is .None { "" } else { core.glance(q.worth.isk) }, p.px(64.0), 14.0, NUM, p.text, true)
+                }
+            }
+        }
+    }
+}
+
+/// The materials of everyone, or of the one pilot.
+fn picked_materials(s: State, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let x = if s.alone() is .Some(i) { s.open.stats.pilots[i].worth.clone() } else { s.open.stats.worth.clone() }
+    x.refined.sort_by { a, b => if a.isk == b.isk { b.units.cmp(a.units) } else if a.isk > b.isk { .Less } else { .Greater } }
+    materials(refined_title(s), x.refined, x.isk, mut v, w, p)
+}
+
+fn refined_title(s: State) -> str { "Refined at ${core.one_dec(s.set.refining_yield)}%" }

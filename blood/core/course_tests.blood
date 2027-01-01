@@ -1,0 +1,59 @@
+namespace core
+
+fn min_ms(n: i64) -> i64 { n * MINUTE_MS }
+
+/// 60 m3 in each of these minutes, by pilot 1: one cubic metre per second.
+fn steady(from: i64, to: i64) -> Vec<MinuteOre> { [MinuteOre { pilot: 1, at: min_ms(m), m3: 60.0 } for m in from..to] }
+
+fn rates(list: [RatePoint]) -> str {
+    let out = ""
+    for p in list { out.push(if p.rate is .Some(r) { "${one_dec(r)} " } else { "- " }) }
+    out
+}
+
+test "mining and pauses add up, and an open run goes on until the end" {
+    let list: Vec<Stretch> = [Stretch { start: 0, stop: .Some(1000) }, Stretch { start: 1000, stop: .Some(4000), pause: true }, Stretch { start: 4000 }]
+    assert active_between(list, 0, 5000) == 2000 && paused_between(list, 0, 5000) == 3000
+    assert active_between(list, 500, 4500) == 1000 && paused_between(list, 2000, 3000) == 1000
+    assert active_between([], 0, 9) == 0
+}
+
+test "a steady rate is a flat line, and a pause is a gap" {
+    let list: Vec<Stretch> = [Stretch { start: 0, stop: .Some(min_ms(6)) }, Stretch { start: min_ms(6), stop: .Some(min_ms(8)), pause: true }, Stretch { start: min_ms(8) }]
+    let ore = steady(0, 6)
+    ore.append_move(steady(8, 10))
+    assert rates(rate_course(ore, list, 0, min_ms(10), 40)) == "1.0 1.0 1.0 1.0 1.0 1.0 - - 1.0 1.0 "
+}
+
+test "a pause inside a step does not lower its rate" {
+    let list: Vec<Stretch> = [Stretch { start: 0, stop: .Some(min_ms(2)) }, Stretch { start: min_ms(2), stop: .Some(min_ms(4)), pause: true }, Stretch { start: min_ms(4) }]
+    let ore = steady(0, 2)
+    ore.append_move(steady(4, 60))
+    let line = rate_course(ore, list, 0, min_ms(60), 40)
+    assert line.len() == 20 && line[0].rate is .Some(a) && a == 1.0 && line[1].rate is .Some(b) && b == 1.0
+}
+
+test "a long session is drawn in no more steps than asked for" {
+    let list: Vec<Stretch> = [Stretch { start: 0 }]
+    let line = rate_course(steady(0, 600), list, 0, min_ms(600), 40)
+    assert line.len() == 40 && line[0].along < 0.02 && line[39].along > 0.98
+    for p in line { assert p.rate is .Some(r) && r > 0.99 && r < 1.01 }
+}
+
+test "the last few seconds count with the step before them" {
+    let list: Vec<Stretch> = [Stretch { start: 0 }]
+    // Ten seconds into the third minute nothing has come in yet.
+    let line = rate_course(steady(0, 2), list, 0, min_ms(2) + 10_000, 40)
+    assert line.len() == 2 && line[1].rate is .Some(r) && r > 0.8
+}
+
+test "nothing to draw is nothing drawn" {
+    assert rate_course([], [], 5, 5, 40).is_empty() && rate_course([], [], 0, 60_000, 0).is_empty()
+    assert rates(rate_course([], [], 0, min_ms(2), 40)) == "- - "
+}
+
+test "a trend smooths over three minutes and looks at one pilot" {
+    let ore: Vec<MinuteOre> = [MinuteOre { pilot: 1, at: min_ms(10), m3: 30.0 }, MinuteOre { pilot: 2, at: min_ms(11), m3: 99.0 }, MinuteOre { pilot: 1, at: min_ms(2), m3: 30.0 }]
+    assert trend(ore, 1, min_ms(12) + 5, 5) == [0.0, 0.0, 10.0, 10.0, 10.0]
+    assert trend(ore, 3, min_ms(12), 3) == [0.0, 0.0, 0.0]
+}

@@ -1,0 +1,73 @@
+/// Moments in time are whole milliseconds since 1970, UTC. EVE writes its logs in UTC too.
+namespace core
+
+/// One second in milliseconds.
+pub const SECOND_MS: i64 = 1000
+
+/// One minute in milliseconds.
+pub const MINUTE_MS: i64 = 60_000
+
+/// One day in milliseconds.
+pub const DAY_MS: i64 = 86_400_000
+
+/// The UTC day a moment falls on, counted from 1970-01-01.
+pub fn day_number(ms: i64) -> i64 { (ms - ms_of_day(ms)) / DAY_MS }
+
+/// How far into its UTC day a moment is.
+pub fn ms_of_day(ms: i64) -> i64 { ((ms % DAY_MS) + DAY_MS) % DAY_MS }
+
+/// The moment of a date and time, or nothing when there is no such date or time.
+pub fn moment(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> Option<i64> {
+    if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8())) catch { std.Malformed { .. } => return .None }
+    let secs = hour * 3600 + minute * 60 + second
+    .Some(std.time.days_from_civil(date) * DAY_MS + secs.to_i64() * SECOND_MS)
+}
+
+/// `2026-05-05T22:10:35.203Z`: how session and ore times are stored. Always the same length, so
+/// sorting the text sorts the times.
+pub fn iso(ms: i64) -> str {
+    let out = iso_day(day_number(ms))
+    let t = ms_of_day(ms).to_u64()
+    out.push("T")
+    push_padded(mut out, t / 3_600_000, 2)
+    out.push(":")
+    push_padded(mut out, t / 60_000 % 60, 2)
+    out.push(":")
+    push_padded(mut out, t / 1000 % 60, 2)
+    out.push(".")
+    push_padded(mut out, t % 1000, 3)
+    out.push("Z")
+    out
+}
+
+/// `2026-05-05` for a day counted from 1970-01-01.
+pub fn iso_day(day: i64) -> str { std.time.format_date(std.time.civil_from_days(day)) }
+
+/// Reads a stored time back. Any offset is turned into UTC; anything finer than a millisecond is dropped.
+pub fn parse_iso(s: str) -> i64 fails { std.Malformed } {
+    let ns = std.time.parse_rfc3339(s)?.ns
+    let part = ((ns % 1_000_000) + 1_000_000) % 1_000_000
+    (ns - part) / 1_000_000
+}
+
+fn push_padded(mut out: str, n: u64, width: u64) { out.push_u64_pad_start(n, width, std.text.Char('0')) }
+
+/// The digits of `b[from..to]` as a number, or nothing when one of them is not a digit.
+pub fn digits(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let n: u64 = 0
+    for i in from..to {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// `2026-05-05T22:10:35.2030000+00:00`: how version 0.1 writes the time of a price. Prices are put in order
+/// as text, so every one must look like this.
+pub fn iso_offset(ms: i64) -> str {
+    let z = iso(ms)
+    "${z[0..z.len() - 1]}0000+00:00"
+}

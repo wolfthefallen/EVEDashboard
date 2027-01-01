@@ -1,0 +1,60 @@
+namespace evedashboard
+
+fn selling() -> State {
+    let s = State {}
+    s.stations = [store.Station { id: 1, system: "Jita", name: "4-4", region_id: .Some(10), region_name: .None }, store.Station { id: 2, system: "Amarr", name: "VIII", region_id: .Some(20), region_name: .None }, store.Station { id: 3, system: "Lost", name: "X", region_id: .None, region_name: .None }]
+    s
+}
+
+fn trit(units: i64) -> market.HaulLine { market.HaulLine { type_id: 34, name: "Tritanium", units } }
+
+test "a pasted haul is read, valued everywhere and shown best first" {
+    let s = selling()
+    s.paste(.Some("Tritanium\t100\nRubbish\t1"))
+    // A station whose region is unknown cannot be asked.
+    assert s.haul.reading && s.haul.asked == 2 && s.haul_ask is .Some(a) && a.places.len() == 2 && a.serial == 1
+    take(mut s, .Haul(.Read { serial: 1, lines: [trit(100)], missing: ["Rubbish"] }))
+    assert !s.haul.reading && s.haul.missing == ["Rubbish"] && haul_line(s) == "Asking for prices, 0 of 2 stations"
+    take(mut s, .Haul(.Spot { serial: 1, station: 1, prices: [core.Price { type_id: 34, station: 1, buy: .Some(4.0), sell: .Some(5.0) }] }))
+    take(mut s, .Haul(.Spot { serial: 1, station: 2, prices: [core.Price { type_id: 34, station: 2, buy: .Some(3.0), sell: .Some(9.0) }] }))
+    assert haul_line(s) == ""
+    let buy = s.haul.worths(.Buy)
+    assert buy[0].station == 1 && buy[0].isk == 400.0 && s.haul.focus(buy) == .Some(0)
+    let sell = s.haul.worths(.Sell)
+    assert sell[0].station == 2 && sell[0].isk == 900.0
+    send(mut s, .Spot(1))
+    assert s.haul.focus(sell) == .Some(1)
+}
+
+test "answers for an older haul are dropped" {
+    let s = selling()
+    s.new_haul("a", "", [trit(1)])
+    s.new_haul("b", "", [trit(2)])
+    take(mut s, .Haul(.Read { serial: 1, lines: [], missing: ["x"] }))
+    take(mut s, .Haul(.Spot { serial: 1, station: 1, prices: [] }))
+    assert s.haul.serial == 2 && s.haul.lines[0].units == 2 && s.haul.spots.is_empty() && s.haul.missing.is_empty()
+}
+
+test "an empty clipboard and a list of nonsense say so" {
+    let s = selling()
+    s.paste(.Some("  "))
+    assert s.haul.note.starts_with("Nothing is copied") && s.haul_ask is .None
+    s.paste(.None)
+    assert s.haul.note.starts_with("Windows did not")
+    s.paste(.Some("hello"))
+    take(mut s, .Haul(.Read { serial: 1, lines: [], missing: ["hello"] }))
+    assert s.haul.note.starts_with("None of what") && haul_line(s) == ""
+}
+
+test "the ticked sessions are sold together" {
+    let s = three()
+    take(mut s, .Totals(Totals { id: "a", total: worth_total(1.0, 100.0), ores: "", left: 0 }))
+    take(mut s, .Totals(Totals { id: "b", total: worth_total(1.0, 50.0), ores: "", left: 0 }))
+    send(mut s, .Desk(.Tick("a")))
+    send(mut s, .Desk(.Tick("b")))
+    send(mut s, .Sell(true))
+    assert s.tab == .Sell && s.haul.from == "2 sessions" && s.haul.lines == [trit(150)]
+    s.open.name = "Quiet"
+    send(mut s, .Sell(false))
+    assert s.haul.lines.is_empty() && s.haul.note == "There is nothing to sell in Quiet."
+}

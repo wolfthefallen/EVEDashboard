@@ -1,0 +1,75 @@
+namespace evedashboard
+
+fn names(list: [Column]) -> str { std.text.join(["${c.col.key()}${if c.on_it { "" } else { "-" }}" for c in list], " ") }
+
+const USUAL_LIST: str = "last_30_minutes m3_per_second isk_per_hour earned crit_chance last_ore total_m3- crit_m3- crit_count- crit_isk_percent-"
+
+test "without a stored list, or with nonsense, the usual columns show" {
+    for text in ["", "zebra", "[]", "[{\"column\":\"nobody\",\"visible\":true}]"] { assert names(read_columns(text)) == USUAL_LIST }
+}
+
+test "a stored list keeps its order, drops what nobody knows and gets new columns at the end, hidden" {
+    let list = read_columns("[{\"column\":\"earned\",\"visible\":true},{\"column\":\"gone\",\"visible\":true},{\"column\":\"last_ore\",\"visible\":false},{\"column\":\"earned\",\"visible\":false}]")
+    assert names(list).starts_with("earned last_ore- last_30_minutes- m3_per_second-") && list.len() == ALL.len()
+    assert read_columns(write_columns(list)) == list
+}
+
+test "a column is shown, hidden and moved by one place" {
+    let list = read_columns("")
+    assert names(shifted(list, .Flip(6))).contains("last_ore total_m3 crit_m3-")
+    assert names(shifted(list, .Up(1))).starts_with("m3_per_second last_30_minutes isk")
+    assert names(shifted(list, .Down(0))).starts_with("m3_per_second last_30_minutes isk")
+    for by in [Shift.Up(0), .Down(9), .Flip(10), .Up(10)] { assert shifted(list, by) == list }
+}
+
+test "only as many columns show as there is room for" {
+    let p = pal(false, 100)
+    let list = read_columns("")
+    assert fitting(list, [], 2000.0, 150.0, p).len() == 6 && fitting(list, [], 150.0, 150.0, p).is_empty()
+    assert fitting(list, [], 150.0 + 170.0 + COL_GAP, 150.0, p) == [Col.Trend]
+    // Larger text needs more room.
+    assert fitting(list, [], 150.0 + 170.0 + COL_GAP, 150.0, pal(false, 120)).is_empty()
+    assert columns_note(list, 6) == "The same for every pilot" && columns_note(list, 4) == "This window has room for the first 4"
+}
+
+test "a narrow window shows ISK per hour, or the first number that was picked" {
+    assert narrow_columns(read_columns("")) == [Col.IskHour, .LastOre]
+    let list = read_columns("[{\"column\":\"last_ore\",\"visible\":true},{\"column\":\"total_m3\",\"visible\":true},{\"column\":\"crit_m3\",\"visible\":true}]")
+    assert narrow_columns(list) == [Col.Total, .LastOre]
+    assert narrow_columns([]) == [Col.LastOre]
+}
+
+test "a changed width is kept, rounded and within its limits, and nonsense is passed over" {
+    let text = with_width(with_width("", "earned", 90.4), NAME_KEY, 300.0)
+    text = with_width(text, "earned", 101.6)
+    let list = read_widths(text)
+    assert list.len() == 2 && width_in(list, "earned", 64.0) == 102.0 && width_in(list, NAME_KEY, 0.0) == 300.0 && width_in(list, "last_ore", 82.0) == 82.0
+    assert width_in(read_widths(with_width("", "earned", -5.0)), "earned", 64.0) == WIDTH_MIN && width_in(read_widths(with_width("", "earned", 9000.0)), "earned", 64.0) == WIDTH_MAX
+    for bad in ["", "zebra", "{}", "[{\"column\":1}]"] { assert read_widths(bad).is_empty() }
+}
+
+test "however wide the window is, the numbers stay beside the names" {
+    let p = pal(false, 100)
+    let list = read_columns("")
+    let a = table_plan(list, [], 120.0, 1400.0, false, p)
+    let b = table_plan(list, [], 120.0, 3600.0, false, p)
+    assert a.name == NAME_USUAL && b.name == NAME_USUAL && a.whole == b.whole && a.whole < 900.0
+    // A long name gets what it needs, and in a small window the names give way before a column goes.
+    assert table_plan(list, [], 310.0, 3600.0, false, p).name == 310.0
+    let small = table_plan(list, [], 310.0, 760.0, false, p)
+    assert small.cols.len() == 6 && small.name < 200.0 && small.whole == 760.0
+}
+
+test "a width the user chose counts, but never pushes a column out for the names" {
+    let p = pal(false, 100)
+    let list = read_columns("")
+    let wide = read_widths(with_width(with_width("", NAME_KEY, 500.0), "earned", 120.0))
+    let a = table_plan(list, wide, 120.0, 3600.0, false, p)
+    assert a.name == 500.0 && a.wide[3] == 120.0 && a.wide[2] == 64.0
+    let b = table_plan(list, wide, 120.0, 820.0, false, p)
+    assert b.cols.len() == 6 && b.whole == 820.0 && b.name < 200.0
+    // All of it grows with the text, and a narrow window keeps to its own widths.
+    assert table_plan(list, wide, 120.0, 3600.0, false, pal(false, 150)).name == 750.0
+    let c = table_plan(list, wide, 120.0, 400.0, true, p)
+    assert c.cols == [Col.IskHour, .LastOre] && c.whole == 400.0 && c.wide == [64.0f32, 82.0]
+}

@@ -1,0 +1,299 @@
+/// What the app knows and what can happen to it. Screens only read this; `on` is the one place it changes
+/// in answer to the user, and `take` the one place it changes in answer to the background work.
+namespace evedashboard
+
+/// The program's windows.
+@derive(Copy, Eq)
+enum Win { Main, Sessions, Sell, Crystals }
+
+const MAIN_TITLE: str = "EVE Dashboard"
+/// The pages that can have a window of their own.
+const LOOSE: [Win; 3] = [Win.Sessions, Win.Sell, Win.Crystals]
+
+fn Win.title(w: Win) -> str { match w { .Main => MAIN_TITLE, .Sessions => "EVE Dashboard - Sessions", .Sell => "EVE Dashboard - Sell", .Crystals => "EVE Dashboard - Crystals" } }
+
+@derive(Copy, Eq)
+enum Tab { Live, Sessions, Sell, Crystals, Settings }
+
+/// The window a tab's page can move to.
+fn Tab.win(t: Tab) -> Win { match t { .Sessions => .Sessions, .Sell => .Sell, .Crystals => .Crystals, _ => .Main } }
+
+/// What is open on top of a tab, or beside its table.
+@derive(Copy, Eq)
+enum Page { None, Columns, Stations, Licences, Deposits }
+
+@derive(Eq)
+enum Msg {
+    Beat
+    Go(Tab)
+    Show(Page)
+    /// Gives a page its own window, and takes it back.
+    Pop(Win)
+    Unpop(Win)
+    Find(str)
+    /// Shows the session with this id on the Sessions page.
+    Open(str)
+    Desk(Move)
+    /// Sells the open session's materials, or with `true` those of the ticked ones.
+    Sell(bool)
+    /// Shows this station's prices.
+    Spot(i64)
+    /// Shows a deposit's ores; the second also leaves the page one picks it from.
+    Deposit(u64)
+    PickDeposit(u64)
+    /// The user closed the main window.
+    Hide
+    Ask(Want)
+    Set(store.Change)
+    Type(Entry, str)
+    Column(Shift)
+    /// Somebody takes hold of a column's edge. With it goes how wide the column is then.
+    Grip(f32)
+    /// The edge of a column is so far from where it was taken. The last number is the widest it may get.
+    Pull(str, f32, f32)
+    /// Gives a column this width.
+    Widen(str, f32)
+    AddStation
+    DropStation(i64)
+    CloseBar(BarKind)
+    Past(PastMove)
+    Nothing
+}
+
+/// Something the user asked for that a screen cannot do itself. The main loop carries it out.
+@derive(Copy, Eq)
+enum Want { CopyStore, Retry, StartFresh, ChooseFolder, LookAgain, GetUpdate, ShowLog, CheckData, TellIcon, Paste, Import, Export, Front(Win), Autostart(bool) }
+
+/// The fields one types into.
+@derive(Copy, Eq)
+enum Entry { Yield, Idle, StationId, StationName, StationSystem, StationRegion, StationRegionId }
+
+/// What is in those fields while it is not, or not yet, a setting.
+struct Typed { yield_text: Option<str> = .None, idle: Option<str> = .None, id: str = "", name: str = "", system: str = "", region_name: str = "", region_id: str = "", settle_at: i64 = 0 }
+
+/// Whether there is a store to show.
+@derive(Copy, Eq)
+enum Store { Looking, Missing, Copying, Busy, Broken, Open }
+
+struct State {
+    tab: Tab = .Live
+    page: Page = .None
+    /// The pages in windows of their own.
+    out: Vec<Win> = []
+    /// False while only the icon is there.
+    shown: bool = true
+    /// The user wants the whole program to end.
+    quit: bool = false
+    /// This PC's time.
+    now: i64 = 0
+    set: store.Settings = store.Settings {}
+    autostart: winhost.Autostart = .Off
+    store: Store = .Looking
+    /// Why there is no store, when more is known.
+    why: str = ""
+    /// The session under way or, without one, the newest.
+    live: Detail = Detail {}
+    open: Detail = Detail {}
+    sessions: Vec<SessionRow> = []
+    desk: Desk = Desk {}
+    haul: Haul = Haul {}
+    past: Past = Past {}
+    /// There is memory to give back.
+    trim: bool = false
+    /// For each of `core.ROCKS`, the minerals in it.
+    rocks: Vec<str> = []
+    watch: Watch = Watch {}
+    bars: Vec<Bar> = []
+    stations: Vec<store.Station> = []
+    typed: Typed = Typed {}
+    /// What came of adding or removing a station.
+    station_note: str = ""
+    /// What came of checking the data, empty before.
+    data_note: str = ""
+    newest: Newest = .Unknown
+    /// How wide the column was whose edge is being dragged.
+    grip: f32 = 0.0
+    /// When to let the user hear the volume they just picked.
+    hear_at: i64 = 0
+    wants: Vec<Want> = []
+    changes: Vec<store.Change> = []
+    /// Whatever else the store is to do.
+    sends: Vec<Order> = []
+    want_session: Option<str> = .None
+    haul_ask: Option<HaulAsk> = .None
+}
+
+fn State.is_out(s: State, w: Win) -> bool { for x in s.out { if x == w { return true } }; false }
+
+/// Goes to a page wherever it is.
+fn State.show_tab(mut s: State, t: Tab) {
+    if s.is_out(t.win()) { s.wants.push(.Front(t.win())); return }
+    s.tab = t
+    if !s.out.is_empty() { s.wants.push(.Front(.Main)) }
+}
+
+/// Now, in EVE's time.
+fn State.eve_now(s: State) -> i64 { s.now - s.watch.ahead }
+
+/// True while the session on the Live page is still the one being recorded.
+fn State.under_way(s: State) -> bool { !s.watch.session.is_empty() && s.watch.session == s.live.id }
+
+/// How long the volume must stay put before it is heard.
+const HEAR_AFTER_MS: i64 = 350
+
+fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Beat => ()
+        .Go(t) => {
+            s.settle()
+            s.tab = t
+            s.page = .None
+            s.typed = Typed {}
+            s.station_note = ""
+            if t == .Sessions { s.close_bar(.Added); s.open_newest() }
+        }
+        .Show(x) => { s.settle(); s.page = x; s.station_note = "" }
+        .Pop(w) => if !s.is_out(w) { s.out.push(w) }
+        .Unpop(w) => s.out = s.out.filter { x => x != w }
+        .Find(text) => { s.desk.find = move text; s.desk.top = true }
+        .Open(id) => { s.close_past(); if !s.is_out(.Sessions) { s.tab = .Sessions }; s.page = .None; s.desk.deep = true; s.open_session(id) }
+        .Desk(m) => s.wander(move m)
+        .Sell(several) => s.sell(several)
+        .Spot(id) => s.haul.pick = id
+        .Deposit(i) => if i != core.deposit_index(s.set.crystals) { s.choose(.Crystals(core.DEPOSITS[i].id.clone())) }
+        .PickDeposit(i) => { s.choose(.Crystals(core.DEPOSITS[i].id.clone())); s.page = .None }
+        .Ask(w) => s.wants.push(w)
+        .Hide => {
+            s.settle()
+            if !s.set.keep_running { s.quit = true; return }
+            s.shown = false
+            s.out = []
+            s.close_past()
+            if !s.set.icon_told { s.wants.push(.TellIcon); s.choose(.IconTold) }
+        }
+        .Set(c) => {
+            if c is .Volume(_) | .Sound(true) { s.hear_at = s.now + HEAR_AFTER_MS }
+            if c is .Sound(false) { s.hear_at = 0 }
+            s.choose(move c)
+        }
+        .Type(e, text) => s.type_in(e, text)
+        .Column(c) => s.choose(.Columns(write_columns(shifted(read_columns(s.set.columns), c))))
+        .Grip(w) => s.grip = w
+        .Pull(key, by, most) => s.choose(.Widths(with_width(s.set.widths, key, smaller(s.grip + by, most))))
+        .Widen(key, w) => s.choose(.Widths(with_width(s.set.widths, key, w)))
+        .AddStation => match move (try station_from(s.typed)) {
+            .Ok(st) => { s.station_note = ""; s.sends.push(.AddStation(move st)) }
+            .Err(e) => s.station_note = e.why
+        }
+        .DropStation(id) => { s.station_note = ""; s.sends.push(.DropStation(id)) }
+        .CloseBar(k) => s.close_bar(k)
+        .Past(m) => s.old_logs(move m)
+        .Nothing => ()
+    }
+}
+
+/// Takes a choice over at once; the store hears of it in the main loop.
+fn State.choose(mut s: State, move c: store.Change) {
+    let _ = s.set.put(c.clone())
+    // What is being dragged gives many values. Only the last one matters.
+    let n = s.changes.len()
+    let again = n > 0 && ((c is .Volume(_) && s.changes[n - 1] is .Volume(_)) || (c is .Widths(_) && s.changes[n - 1] is .Widths(_)))
+    if again { s.changes[n - 1] = move c } else { s.changes.push(move c) }
+}
+
+/// What is typed stands in its field. A number counts only once the user stops typing: on the way to 15 there
+/// is a 1, and a pause after one minute would come at once.
+fn State.type_in(mut s: State, e: Entry, text: str) {
+    match e {
+        .Yield => { s.typed.yield_text = .Some(text.clone()); s.typed.settle_at = s.now + SETTLE_MS }
+        .Idle => { s.typed.idle = .Some(text.clone()); s.typed.settle_at = s.now + SETTLE_MS }
+        .StationId => s.typed.id = text.clone()
+        .StationName => s.typed.name = text.clone()
+        .StationSystem => s.typed.system = text.clone()
+        .StationRegion => s.typed.region_name = text.clone()
+        .StationRegionId => s.typed.region_id = text.clone()
+    }
+}
+
+const SETTLE_MS: i64 = 900
+
+/// Takes over the numbers that were typed, as far as they can be used.
+fn State.settle(mut s: State) {
+    if s.typed.settle_at == 0 { return }
+    s.typed.settle_at = 0
+    if yield_of(s.typed.yield_text ?? "") is .Some(v) && v != s.set.refining_yield { s.choose(.RefiningYield(v)) }
+    if minutes_of(s.typed.idle ?? "") is .Some(v) && v != s.set.idle_minutes { s.choose(.IdleMinutes(v)) }
+}
+
+/// A refining yield that can be used. Some write a comma for the point.
+fn yield_of(text: str) -> Option<f64> {
+    let n: Option<f64> = try std.num.parse_f64(std.text.replace(std.text.trim(text), ",", "."))
+    if n is .Some(v) && v >= store.YIELD_MIN && v <= store.YIELD_MAX { n } else { .None }
+}
+
+fn minutes_of(text: str) -> Option<i64> {
+    let n = whole_of(text)
+    if n is .Some(v) && v >= 1 && v <= store.IDLE_MAX { n } else { .None }
+}
+
+fn whole_of(text: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(std.text.trim(text))
+    n
+}
+
+/// Why a station cannot be added.
+struct Unfit { why: str }
+
+fn station_from(t: Typed) -> store.Station fails { Unfit } {
+    let id = whole_of(t.id) ?? 0
+    if id <= 0 { fail Unfit { why: "The station ID is a whole number, such as 60012667." } }
+    if std.text.trim(t.name).is_empty() || std.text.trim(t.system).is_empty() { fail Unfit { why: "Please fill in the station's name and system." } }
+    let area = whole_of(t.region_id)
+    if area is .None && !std.text.trim(t.region_id).is_empty() { fail Unfit { why: "The region ID is a whole number, such as 10000002, or empty." } }
+    let named = std.text.trim(t.region_name).clone()
+    store.Station { id, system: std.text.trim(t.system).clone(), name: std.text.trim(t.name).clone(), region_id: area, region_name: if named.is_empty() { .None } else { .Some(move named) } }
+}
+
+/// Puts one piece of news from the background work into the state.
+fn take(mut s: State, move n: News) {
+    match move n {
+        .Store(st, why) => { s.store = st; s.why = move why }
+        .Bar(b) => s.put_bar(move b)
+        .BarGone(k) => s.close_bar(k)
+        .Sessions(rows, left) => s.take_list(move rows, left)
+        .Totals(t) => {
+            s.desk.left = t.left
+            s.take_total(t.id, t.total.clone(), t.ores)
+        }
+        .Live(d) => {
+            if !d.id.is_empty() {
+                s.take_total(d.id, reporting.total_of(d.stats), "")
+                // Pilots may have joined since the list was read.
+                if s.row_of(d.id) is .Some(i) { s.sessions[i].pilots = d.stats.pilots.len() }
+                if d.id == s.open.id { s.open = d.clone() }
+            }
+            s.live = move d
+        }
+        .Opened(d) => s.open = move d
+        .Haul(h) => s.take_haul(move h)
+        .Past(p) => s.take_past(move p)
+        .Show(id) => { s.close_past(); s.desk.deep = true; s.open_session(id); s.desk.follow = true }
+        .Rocks(list) => s.rocks = move list
+        .Watch(w) => s.watch = move w
+        .Stations(list, note) => {
+            if note.is_empty() && list.len() > s.stations.len() { s.typed = Typed {} }
+            s.stations = move list
+            s.station_note = move note
+        }
+        // Meant for a setting the store did not take.
+        .Settings(set) => s.set = move set
+        .Data(text) => s.data_note = move text
+        .Version(v) => {
+            if v is .Newer(r) { s.put_bar(Bar { kind: .Update, text: "Version ${plain_version(r.tag)} is out. You have $VERSION.", short: "Version ${plain_version(r.tag)} is out" }) }
+            s.newest = move v
+        }
+    }
+}
+
+/// `0.2.1` for GitHub's `v0.2.1`.
+fn plain_version(tag: str) -> str { if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() } }

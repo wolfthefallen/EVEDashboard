@@ -1,0 +1,158 @@
+/// What a session's rows add up to.
+namespace store
+
+/// Rows of one pilot in one role with the same kind, ore and minute, added up.
+@derive(sql.Row)
+struct Sum { pilot: i64, role: str, kind: str, ore: Option<i64>, at: str, n: i64, known: i64, units: i64, m3: f64, up: f64, counted: f64, last: str }
+
+/// What one pilot did in one role.
+struct Share {
+    pilot: i64
+    role: core.Role
+    mined: core.Mined = core.Mined {}
+    /// Any ore at all came in.
+    some: bool = false
+    last: i64 = 0
+    ores: Vec<core.OreUnits> = []
+    minutes: Vec<core.MinuteOre> = []
+    /// Where a minute is in `minutes`.
+    at: Map<i64, u64> = Map.new()
+}
+
+/// What the rows of one session add up to. Rows are only ever added to a session, so it remembers how far it
+/// has read, and reading a long session again costs no more than its newest rows.
+pub struct Tally {
+    pub id: str = ""
+    /// Also for each minute, which `Tally.by_minute` needs and which takes longer.
+    minutes: bool = false
+    upto: i64 = 0
+    shares: Vec<Share> = []
+}
+
+/// Nothing read yet. Without `minutes` there is no `Tally.by_minute`.
+pub fn Tally.new(id: str, minutes: bool) -> Tally { Tally { id: id.clone(), minutes } }
+
+/// Adds the rows that came since the last time.
+pub fn Tally.read(mut t: Tally) needs { sql.Db } fails { sql.Error } {
+    let last = sql"SELECT COALESCE(MAX(log_id), 0) FROM log".scalar<i64>()?
+    if last <= t.upto { return }
+    let at = if t.minutes { "substr(eve_timestamp, 1, 16)" } else { "''" }
+    // The plus sign keeps SQLite from walking through the whole session to find its few new rows.
+    let which = if t.upto == 0 { "session_id = ?1 AND log_id > ?2" } else { "+session_id = ?1 AND log_id > ?2" }
+    let rows = sql.query_as<Sum>("SELECT pilot_id AS pilot, role, event_kind AS kind, type_id AS ore, $at AS at, COUNT(*) AS n, COUNT(units) AS known, COALESCE(SUM(units), 0) AS units, COALESCE(SUM(volume_m3), 0.0) AS m3, COALESCE(SUM(CASE WHEN volume_m3 > 0 THEN volume_m3 END), 0.0) AS up, COALESCE(SUM(CASE WHEN units IS NOT NULL THEN volume_m3 END), 0.0) AS counted, MAX(eve_timestamp) AS last FROM log WHERE $which AND log_id <= ?3 GROUP BY pilot_id, role, event_kind, type_id, 5", [.Text(t.id.clone()), .Int(t.upto), .Int(last)])?
+    t.upto = last
+    for r in rows { t.add(r)? }
+}
+
+fn Tally.add(mut t: Tally, r: Sum) fails { sql.Error } {
+    let .Some(role) = core.role_from(r.role) else { fail sql.Error.Decode }
+    let i = t.shares.len()
+    for k in 0..t.shares.len() { if t.shares[k].pilot == r.pilot && t.shares[k].role == role { i = k; break } }
+    if i == t.shares.len() { t.shares.push(Share { pilot: r.pilot, role }) }
+    let last = moment_of(.Some(r.last.clone()))? ?? 0
+    if last > t.shares[i].last { t.shares[i].last = last }
+    if r.up > 0.0 { t.shares[i].some = true }
+    t.shares[i].mined.m3 += r.m3
+    let crit = r.kind == "Crit"
+    if crit { t.shares[i].mined.crits += r.n; t.shares[i].mined.crit_m3 += r.m3 }
+    if r.kind == "Tick" { t.shares[i].mined.ticks += r.n }
+    if r.known > 0 && r.ore is .Some(ore) {
+        let k = t.shares[i].ores.len()
+        for q in 0..t.shares[i].ores.len() { if t.shares[i].ores[q].type_id == ore { k = q; break } }
+        if k == t.shares[i].ores.len() { t.shares[i].ores.push(core.OreUnits { type_id: ore, units: 0, crits: 0, m3: 0.0 }) }
+        t.shares[i].ores[k].units += r.units
+        if crit { t.shares[i].ores[k].crits += r.units }
+        t.shares[i].ores[k].m3 += r.counted
+    }
+    if t.minutes && r.up > 0.0 && (crit || r.kind == "Tick") {
+        // The first 16 characters of a stored time are its date, hour and minute.
+        let at = moment_of(.Some("${r.at}:00.000Z"))? ?? 0
+        if t.shares[i].at.lookup(at) is .Some(k) { t.shares[i].minutes[k].m3 += r.up } else {
+            let _ = t.shares[i].at.insert(at, t.shares[i].minutes.len())
+            t.shares[i].minutes.push(core.MinuteOre { pilot: r.pilot, at, m3: r.up })
+        }
+    }
+}
+
+/// What a Cyno or Combat pilot did never counts; a Booster's only when they mined something as a Booster.
+fn Share.counts(s: Share) -> bool { match s.role { .Miner => true, .Booster => s.some, .Cyno | .Combat => false } }
+
+@derive(sql.Row)
+struct PilotRow { id: i64, name: str, role: str }
+
+/// Everything about the session except what it is worth, which `core.SessionStats.price` adds. A stretch
+/// that has not ended counts up to `as_of`. An unknown session is a warning and gives zeros.
+pub fn Tally.stats(t: Tally, as_of: i64) -> core.SessionStats needs { sql.Db, std.Log } fails { sql.Error } {
+    let id = t.id.clone()
+    let out = core.SessionStats { id: id.clone() }
+    if sql"SELECT 1 FROM session WHERE session_id = $id LIMIT 1".scalar_opt<i64>()? is .None {
+        std.Log.warn("There is no session $id, so its totals are zero.")
+        return move out
+    }
+    let now = core.iso(as_of)
+    out.active = sql"SELECT COALESCE(SUM((julianday(COALESCE(stop_time, $now)) - julianday(start_time)) * 86400), 0.0) FROM session_time WHERE session_id = $id AND is_pause = 0".scalar<f64>()?
+    for s in t.shares { if s.counts() { add_mined(mut out.mined, s.mined) } }
+    // Also the pilots none of whose rows count.
+    for r in sql"SELECT sp.pilot_id AS id, p.name AS name, sp.role AS role FROM session_pilot sp JOIN pilot p ON p.pilot_id = sp.pilot_id WHERE sp.session_id = $id ORDER BY sp.pilot_id".query_as<PilotRow>()? {
+        let .Some(role) = core.role_from(r.role) else { fail sql.Error.Decode }
+        let p = core.PilotStats { pilot: core.Pilot { id: r.id, name: r.name.clone(), role }, last: .None, mined: core.Mined {}, ores: [] }
+        for s in t.shares {
+            if s.pilot != r.id || !s.counts() { continue }
+            add_mined(mut p.mined, s.mined)
+            if p.last is .None || (p.last is .Some(l) && l < s.last) { p.last = .Some(s.last) }
+            for o in s.ores {
+                let k = p.ores.len()
+                for q in 0..p.ores.len() { if p.ores[q].type_id == o.type_id { k = q; break } }
+                if k == p.ores.len() { p.ores.push(o) } else {
+                    p.ores[k].units += o.units
+                    p.ores[k].crits += o.crits
+                    p.ores[k].m3 += o.m3
+                }
+            }
+        }
+        p.ores.sort_by { a, b => a.type_id.cmp(b.type_id) }
+        out.pilots.push(move p)
+    }
+    move out
+}
+
+fn add_mined(mut a: core.Mined, b: core.Mined) {
+    a.m3 += b.m3
+    a.crit_m3 += b.crit_m3
+    a.crits += b.crits
+    a.ticks += b.ticks
+}
+
+/// What each pilot mined in each minute. Only ore that counts.
+pub fn Tally.by_minute(t: Tally) -> Vec<core.MinuteOre> {
+    let out: Vec<core.MinuteOre> = []
+    for s in t.shares { if s.counts() { for m in s.minutes { out.push(m) } } }
+    move out
+}
+
+/// `Tally.stats` of a session read once.
+pub fn session_stats(id: str, as_of: i64) -> core.SessionStats needs { sql.Db, std.Log } fails { sql.Error } {
+    let t = Tally.new(id, false)
+    t.read()?
+    t.stats(as_of)?
+}
+
+/// A stored time, or nothing for a missing one.
+pub fn moment_of(text: Option<str>) -> Option<i64> fails { sql.Error } {
+    let .Some(t) = text else { return .None }
+    let at = core.parse_iso(t) catch { _ => fail sql.Error.Decode }
+    .Some(at)
+}
+
+@derive(sql.Row)
+struct StretchRow { start: str, stop: Option<str>, is_pause: i64 }
+
+/// The runs and pauses of a session, in order.
+pub fn stretches(id: str) -> Vec<core.Stretch> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<core.Stretch> = []
+    for r in sql"SELECT start_time AS start, stop_time AS stop, is_pause FROM session_time WHERE session_id = $id ORDER BY start_time, session_time_id".query_as<StretchRow>()? {
+        let start = moment_of(.Some(r.start.clone()))? ?? 0
+        out.push(core.Stretch { start, stop: moment_of(r.stop)?, pause: r.is_pause != 0 })
+    }
+    move out
+}

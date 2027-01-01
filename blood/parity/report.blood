@@ -1,0 +1,67 @@
+/// What the Sessions and Sell pages show, for comparing.
+namespace parity
+
+@derive(sql.Row, Copy)
+struct SavedPrice { type_id: i64, buy: Option<f64>, sell: Option<f64> }
+
+fn report(game: core.GameData) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.Log } fails { sql.Error } {
+    let set = store.load_settings()?
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let kept: Vec<reporting.Total> = []
+    for s in reporting.list_sessions()? {
+        let stats = reporting.session(s.id, game, set.price_mode, set.refining_yield, now)?
+        let total = reporting.total_of(stats)
+        let start = if s.start == 0 { "never" } else { core.iso(s.start) }
+        say("${s.id} $start ${s.pilots} ${total.secs} ${total.worth.isk} ${if s.archived { "True" } else { "False" }} ${s.merged_into} ${s.name}")
+        let each = reporting.ores_of(stats, game, set.price_mode, set.refining_yield)?
+        let all = reporting.sum_ores(each)
+        all.sort_by { a, b => a.type_id.cmp(b.type_id) }
+        for o in all { say("  all ${o.type_id} ${o.m3}") }
+        for i in 0..stats.pilots.len() {
+            let p = stats.pilots[i].clone()
+            let ores = each[i].clone()
+            ores.sort_by { a, b => a.type_id.cmp(b.type_id) }
+            for o in ores { say("  ${p.pilot.id} ${core.role_text(p.pilot.role)} ${o.type_id} ${o.m3} ${o.isk} ${o.name}") }
+            for m in by_type(p.worth.refined) { say("  ${p.pilot.id} ${m.type_id} ${m.units}") }
+        }
+        let list = store.stretches(s.id)?
+        let pauses = [" ${core.iso(x.start)}/${core.iso(x.stop ?? 0)}" for x in list if x.pause && x.stop is .Some(_)]
+        let done = 0
+        for x in list { if !x.pause && x.stop is .Some(to) { done += to - x.start } }
+        say("  time ${done.to_f64() / 1000.0}${if pauses.is_empty() { " " } else { std.text.join(pauses, "") }}")
+        if !s.archived { kept.push(move total) }
+    }
+    let sum = reporting.together(kept)
+    say("together ${sum.secs} ${sum.worth.isk}")
+    for m in by_type(sum.worth.refined) { say("  ${m.type_id} ${m.units} ${m.isk}") }
+    let haul = [market.HaulLine { type_id: m.type_id, name: m.name.clone(), units: m.units } for m in sum.worth.refined]
+    let places = store.stations()?
+    places.sort_by { a, b => a.id.cmp(b.id) }
+    for (mode, name) in [(core.PriceMode.Buy, "Buy"), (core.PriceMode.Sell, "Sell"), (core.PriceMode.Split, "Split")] {
+        for at in places {
+            let rows = sql.query_as<SavedPrice>("SELECT type_id, isk_buy AS buy, isk_sell AS sell FROM market_data WHERE station_id = ?1 ORDER BY fetched_at, marketdata_id", [.Int(at.id)])?
+            let w = market.value_haul(haul, at.id, [core.Price { type_id: r.type_id, station: at.id, buy: r.buy, sell: r.sell } for r in rows], mode)
+            say("haul $name ${at.id} ${w.isk} ${w.unpriced}")
+        }
+    }
+}
+
+fn by_type(list: [core.Refined]) -> Vec<core.Refined> {
+    let out = [m.clone() for m in list]
+    out.sort_by { a, b => a.type_id.cmp(b.type_id) }
+    move out
+}
+
+fn crystals(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Log } {
+    let game = core.GameData.new()
+    provide { sql.sqlite.Open(path, trusted: true) } { game = sde.read_ores()? } catch { e => std.Log.error(std.text.show(e)) }
+    let has = core.minerals_of(game)
+    let bad: u64 = 0
+    for i in 0..core.ROCKS.len() {
+        let r = core.ROCKS[i]
+        say("${r.crystal.name()} ${r.name}: ${has[i]}")
+        if has[i].is_empty() { bad += 1 }
+        for d in core.DEPOSITS { if d.name == r.name && !has[i].contains(d.gives) { bad += 1 } }
+    }
+    say(if bad == 0 { "all known" } else { "$bad wrong" })
+}

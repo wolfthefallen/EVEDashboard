@@ -1,0 +1,15 @@
+/// What saved sessions add up to: each on its own, several together, and all of them.
+Package {
+    name: "reporting"
+    version: "0.2.0"
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "market", source: .Path { path: "../market" }, caps: [.Clock] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

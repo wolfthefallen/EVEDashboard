@@ -1,0 +1,20 @@
+namespace winhost
+
+test "starting with Windows is added, seen and taken away" {
+    provide { std.sys.Host, Native } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // A registry of its own, in a file, so the test changes nothing on this PC.
+        assert Native.registry_file(std.bytes.of_str(std.path.join(dir.path(), "user.dat"))) == 1
+        assert autostart() == .Off && set_autostart(false)
+        assert set_autostart(true) && autostart() == .On
+        assert set_autostart(true) && autostart() == .On
+        assert set_autostart(false) && autostart() == .Off
+    }
+}
+
+test "only web pages and folders can be opened" {
+    provide { std.sys.Host, Native } {
+        for what in ["", "notepad.exe", "C:\\Windows\\notepad.exe", "file:///C:/Windows/notepad.exe", "http://example.com", "C:\\no such folder"] { assert !show_outside(what) }
+    }
+}

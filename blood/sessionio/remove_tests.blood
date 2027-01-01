@@ -1,0 +1,44 @@
+namespace sessionio
+
+test "deleting takes the session with its rows and leaves pilots, prices and other sessions" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let a = saved("A", [(0, 10, 0)], [1, 2])?
+        let b = saved("B", [(100, 110, 0)], [101])?
+        let _ = sql"INSERT OR IGNORE INTO market_stations (station_id, system_name, station_name) VALUES (60003760, 'Jita', 'IV')".exec()?
+        let _ = sql"INSERT INTO market_data (type_id, station_id, session_id, fetched_at, isk_buy) VALUES (34, 60003760, $a, '2026-05-05T12:00:00.0000000+00:00', 4.0)".exec()?
+        assert remove(a)? == Removed { rows: 2 }
+        assert remove(a)? == Removed {} && remove("nobody")? == Removed {}
+        assert sql"SELECT (SELECT COUNT(*) FROM session) || ' ' || (SELECT COUNT(*) FROM session_time) || ' ' || (SELECT COUNT(*) FROM session_pilot) || ' ' || (SELECT COUNT(*) FROM log) || ' ' || (SELECT COUNT(*) FROM pilot) || ' ' || (SELECT COUNT(*) FROM market_data)".scalar<str>()? == "1 1 1 1 1 1"
+        assert rows_of(b)? == "1 13:41 Tick 1230 50 5.0 Miner"
+    }
+}
+
+test "what was deleted is not caught up with again, whichever goes first" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let a = saved("A", [(0, 10, 0)], [1, 2])?
+        let b = saved("B", [(100, 110, 0)], [101])?
+        let _ = remove(b)?
+        assert store.read_setting(store.CATCH_UP_AFTER)? == .Some(core.iso(at_min(110)))
+        let _ = remove(a)?
+        assert store.read_setting(store.CATCH_UP_AFTER)? == .Some(core.iso(at_min(110)))
+        let .Some(m) = store.marks()? else { fail sql.Error.Usage }
+        assert m.pilots.is_empty() && m.others.at == at_min(110) + 1
+    }
+}
+
+test "a session added by hand to an empty store does not open up the time since" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let now = at_min(100_000)
+        store.keep_past_closed(now)?
+        let _ = saved("Old", [(0, 10, 0)], [1])?
+        let .Some(m) = store.marks()? else { fail sql.Error.Usage }
+        assert m.others.at == core.day_number(now) * core.DAY_MS
+        // With sessions there already it changes nothing.
+        let _ = sql"DELETE FROM setting".exec()?
+        store.keep_past_closed(now)?
+        assert store.read_setting(store.CATCH_UP_AFTER)? is .None
+    }
+}

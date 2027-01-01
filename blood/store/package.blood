@@ -1,0 +1,12 @@
+/// The session store: opening it safely, its tables, its upgrades, the settings and the totals.
+Package {
+    name: "store"
+    version: "0.2.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "yaml", source: .Blood },
+    ]
+}

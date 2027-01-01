@@ -1,0 +1,16 @@
+/// What ore is worth: asking for prices, keeping them with their session, and the sums.
+Package {
+    name: "market"
+    version: "0.2.0"
+    caps: [.Clock]
+    test_caps: [.Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "xml", source: .Blood },
+    ]
+    test_deps: [
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

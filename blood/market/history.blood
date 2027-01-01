@@ -1,0 +1,97 @@
+/// Prices for sessions of the past. What was paid then is known only as far as prices were kept back
+/// then, so those are averaged, and today's prices fill what is missing.
+namespace market
+
+/// A session that needs prices, and the time it covers.
+@derive(Eq)
+pub struct Target { pub session: str, pub from: i64, pub to: i64 }
+
+/// Where a session's prices came from.
+@derive(Copy, Eq)
+pub enum Basis { Averaged, Mixed, Today }
+
+/// How one session of the past was priced. The counts are materials, `rows` are the prices averaged.
+@derive(Eq)
+pub struct Priced { pub session: str, pub station: i64, pub basis: Basis, pub averaged: u64, pub rows: u64, pub today: u64, pub unpriced: u64 }
+
+struct Half { session: str, rows: Map<i64, u64>, gaps: Vec<i64> }
+
+/// Sessions of the past whose averages are saved, and which may still need today's prices.
+pub struct PastPrices { priv station: i64, priv types: Vec<i64>, priv halves: Vec<Half> }
+
+@derive(sql.Row)
+struct OldPrice { type_id: i64, session_id: str, fetched_at: str, isk_buy: Option<f64>, isk_sell: Option<f64> }
+
+/// An average in the making.
+@derive(Copy)
+struct Mean { sum: f64 = 0.0, count: u64 = 0 }
+
+fn Mean.add(mut m: Mean, v: Option<f64>) { if v is .Some(x) { m.sum += x; m.count += 1 } }
+
+fn Mean.value(m: Mean) -> Option<f64> { if m.count > 0 { .Some(m.sum / m.count.to_f64()) } else { .None } }
+
+/// Both averages of one material, and how many prices went into them.
+@derive(Copy)
+struct Sums { buy: Mean = Mean {}, sell: Mean = Mean {}, rows: u64 = 0 }
+
+/// Gives each session the average of the prices kept while it lasted, at this station. Prices of the
+/// sessions being priced do not count, or a later day would average an earlier day's averages.
+pub fn average_past(targets: [Target], types: [i64], station: i64, mode: core.PriceMode) -> PastPrices needs { sql.Db } fails { sql.Error } {
+    let wanted: Set<i64> = Set.new()
+    for t in types { let _ = wanted.insert(t) }
+    let kept: Vec<(i64, OldPrice)> = []
+    for r in move (sql"SELECT type_id, session_id, fetched_at, isk_buy, isk_sell FROM market_data WHERE station_id = $station".query_as<OldPrice>()?) {
+        if !wanted.contains(r.type_id) || [t.session == r.session_id for t in targets].contains(true) { continue }
+        let at: Option<i64> = try core.parse_iso(r.fetched_at)
+        if at is .Some(ms) { kept.push((ms, move r)) }
+    }
+    let out = PastPrices { station, types: types.to_vec(), halves: [] }
+    for t in targets {
+        let half = Half { session: t.session.clone(), rows: Map.new(), gaps: [] }
+        let sums: Map<i64, Sums> = Map.new()
+        for (at, r) in kept {
+            if at < t.from || at > t.to { continue }
+            let s = sums.lookup(r.type_id) ?? Sums {}
+            s.buy.add(r.isk_buy)
+            s.sell.add(r.isk_sell)
+            s.rows += 1
+            let _ = sums.insert(r.type_id, s)
+        }
+        for id in types {
+            let s = sums.lookup(id) ?? Sums {}
+            let p = core.Price { type_id: id, station, buy: s.buy.value(), sell: s.sell.value() }
+            if p.buy is .Some(_) || p.sell is .Some(_) {
+                save_price(t.session, p, core.iso_offset(t.to))?
+                let _ = half.rows.insert(id, s.rows)
+            }
+            if !core.price_covers(p.buy, p.sell, mode) { half.gaps.push(id) }
+        }
+        out.halves.push(move half)
+    }
+    move out
+}
+
+/// Every item some session still has no price for. Each needs asking only once.
+pub fn PastPrices.gaps(p: PastPrices) -> Vec<i64> {
+    [t for t in p.types if p.halves.any { h => h.gaps.contains(t) }]
+}
+
+/// Fills the gaps with today's prices and tells how each session was priced.
+pub fn PastPrices.fill(p: PastPrices, today: [core.Price], now: i64) -> Vec<Priced> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Priced> = []
+    for h in p.halves {
+        let r = Priced { session: h.session.clone(), station: p.station, basis: .Today, averaged: 0, rows: 0, today: 0, unpriced: 0 }
+        let filled: Set<i64> = Set.new()
+        for price in today {
+            if !h.gaps.contains(price.type_id) { continue }
+            save_price(h.session, price, core.iso_offset(now))?
+            let _ = filled.insert(price.type_id)
+        }
+        for t in p.types {
+            if filled.contains(t) { r.today += 1 } else if h.rows.lookup(t) is .Some(n) { r.averaged += 1; r.rows += n } else { r.unpriced += 1 }
+        }
+        if r.averaged > 0 { r.basis = if r.today > 0 { .Mixed } else { .Averaged } }
+        out.push(move r)
+    }
+    move out
+}

@@ -1,0 +1,186 @@
+/// A session as a JSON file, in the format of version 0.1: either app reads what the other wrote.
+namespace sessionio
+
+const FORMAT: str = "EveDashboardSessionExport"
+/// The newest layout of the file this app knows.
+const FILE_VERSION: i64 = 1
+
+/// A session's id in a file. Old files number their sessions, and leave the id out beside prices.
+struct FileId { text: str }
+
+fn FileId.of(id: str) -> FileId { FileId { text: id.clone() } }
+
+impl std.Json for FileId {
+    fn to_json(x: FileId, mut out: [u8], mut at: u64) { std.Json.to_json(x.text, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> FileId fails { std.json.Bad } { FileId.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> FileId fails { std.json.Bad } {
+        while at < bytes.len() && std.text.is_ascii_space(bytes[at]) { at += 1 }
+        if at < bytes.len() && bytes[at] == '"' { return FileId { text: std.json.get_str(bytes, mut at)? } }
+        let n: i64 = std.Json.from_json(bytes, mut at)?
+        FileId { text: "$n" }
+    }
+    fn absent() -> FileId fails { std.json.Bad } { FileId { text: "" } }
+}
+
+@derive(std.Json)
+struct Manifest { format: str, schema_version: i64, app_version: str = "", exported_at: str = "", session_id: FileId, session_name: str = "" }
+
+@derive(std.Json)
+struct FileSession { session_id: FileId, name: str, notes: Option<str>, archived: bool = false, merged_into: Option<str> }
+
+@derive(std.Json)
+struct FileTime { session_time_id: i64 = 0, session_id: FileId, start_time: str, stop_time: Option<str>, is_pause: i64 }
+
+@derive(std.Json)
+struct FilePilot { pilot_id: i64, name: str }
+
+@derive(std.Json)
+struct FileMember { session_id: FileId, pilot_id: i64, role: str = "Miner" }
+
+@derive(std.Json)
+struct FileLine { log_id: i64 = 0, session_id: FileId, pilot_id: i64, eve_timestamp: str, event_kind: str, type_id: Option<i64>, units: Option<i64>, volume_m3: Option<f64>, role: str = "Miner" }
+
+@derive(std.Json)
+struct FileStation { station_id: i64, system_name: str, station_name: str, region_id: Option<i64>, region_name: Option<str> }
+
+@derive(std.Json)
+struct FilePrice { market_data_id: i64 = 0, type_id: i64, station_id: i64, session_id: FileId = FileId { text: "" }, fetched_at: str, isk_buy: Option<f64>, isk_sell: Option<f64> }
+
+@derive(std.Json)
+struct File {
+    _manifest: Manifest
+    session: Vec<FileSession>
+    session_time: Vec<FileTime>
+    pilot: Vec<FilePilot>
+    session_pilot: Vec<FileMember>
+    log: Vec<FileLine>
+    market_stations: Vec<FileStation>
+    market_data: Vec<FilePrice>
+}
+
+/// Only enough to tell whether it is such a file at all.
+@derive(std.Json)
+struct Cover { _manifest: Option<Label> }
+
+@derive(std.Json)
+struct Label { format: str = "", schema_version: i64 = 0 }
+
+@derive(sql.Row)
+struct SessionOut { name: str, notes: Option<str>, archived: i64, merged_into: Option<str> }
+@derive(sql.Row)
+struct TimeOut { id: i64, start: str, stop: Option<str>, pause: i64 }
+@derive(sql.Row)
+struct MemberOut { id: i64, name: str, role: str }
+@derive(sql.Row)
+struct LineOut { id: i64, pilot: i64, at: str, kind: str, type_id: Option<i64>, units: Option<i64>, m3: Option<f64>, role: str }
+@derive(sql.Row)
+struct StationOut { id: i64, system: str, name: str, region_id: Option<i64>, region_name: Option<str> }
+@derive(sql.Row)
+struct PriceOut { id: i64, type_id: i64, station: i64, at: str, buy: Option<f64>, sell: Option<f64> }
+
+/// The session as the text of a file. `version` is this app's, `now` the moment of writing.
+pub fn export_text(id: str, version: str, now: i64) -> str needs { sql.Db } fails { sql.Error, store.Refused } {
+    // Read in one transaction, so that ore that comes in meanwhile is in all of it or in none.
+    let f = sql.tx_with(.Deferred) { tx => provide { sql.InTx(tx.id()) } { read_out(id, version, now)? } }?
+    std.json.format_pretty(std.json.encode(f)) catch { _ => fail store.Refused { reason: "The session is too large for a file." } }
+}
+
+fn read_out(id: str, version: str, now: i64) -> File needs { sql.Db } fails { sql.Error, store.Refused } {
+    let found = sql"SELECT name, notes, archived, merged_into FROM session WHERE session_id = $id".query_as<SessionOut>()?
+    if found.is_empty() { fail store.Refused { reason: "The session is not there any more." } }
+    let s = found[0]
+    let out = File {
+        _manifest: Manifest { format: FORMAT, schema_version: FILE_VERSION, app_version: version.clone(), exported_at: core.iso_offset(now), session_id: FileId.of(id), session_name: s.name.clone() }
+        session: [FileSession { session_id: FileId.of(id), name: s.name.clone(), notes: s.notes.clone(), archived: s.archived != 0, merged_into: s.merged_into.clone() }]
+        session_time: [], pilot: [], session_pilot: [], log: [], market_stations: [], market_data: []
+    }
+    for t in sql"SELECT session_time_id AS id, start_time AS start, stop_time AS stop, is_pause AS pause FROM session_time WHERE session_id = $id ORDER BY session_time_id".query_as<TimeOut>()? {
+        out.session_time.push(FileTime { session_time_id: t.id, session_id: FileId.of(id), start_time: t.start.clone(), stop_time: t.stop.clone(), is_pause: t.pause })
+    }
+    for m in sql"SELECT sp.pilot_id AS id, p.name AS name, sp.role AS role FROM session_pilot sp JOIN pilot p ON p.pilot_id = sp.pilot_id WHERE sp.session_id = $id ORDER BY sp.pilot_id".query_as<MemberOut>()? {
+        out.pilot.push(FilePilot { pilot_id: m.id, name: m.name.clone() })
+        out.session_pilot.push(FileMember { session_id: FileId.of(id), pilot_id: m.id, role: m.role.clone() })
+    }
+    for l in sql"SELECT log_id AS id, pilot_id AS pilot, eve_timestamp AS at, event_kind AS kind, type_id, units, volume_m3 AS m3, role FROM log WHERE session_id = $id ORDER BY log_id".query_as<LineOut>()? {
+        out.log.push(FileLine { log_id: l.id, session_id: FileId.of(id), pilot_id: l.pilot, eve_timestamp: l.at.clone(), event_kind: l.kind.clone(), type_id: l.type_id, units: l.units, volume_m3: l.m3, role: l.role.clone() })
+    }
+    for x in sql"SELECT station_id AS id, system_name AS system, station_name AS name, region_id, region_name FROM market_stations WHERE station_id IN (SELECT station_id FROM market_data WHERE session_id = $id) ORDER BY station_id".query_as<StationOut>()? {
+        out.market_stations.push(FileStation { station_id: x.id, system_name: x.system.clone(), station_name: x.name.clone(), region_id: x.region_id, region_name: x.region_name.clone() })
+    }
+    for d in sql"SELECT marketdata_id AS id, type_id, station_id AS station, fetched_at AS at, isk_buy AS buy, isk_sell AS sell FROM market_data WHERE session_id = $id ORDER BY type_id, station_id, marketdata_id".query_as<PriceOut>()? {
+        out.market_data.push(FilePrice { market_data_id: d.id, type_id: d.type_id, station_id: d.station, session_id: FileId.of(id), fetched_at: d.at.clone(), isk_buy: d.buy, isk_sell: d.sell })
+    }
+    move out
+}
+
+/// What came of reading a file in.
+@derive(Eq)
+pub struct Imported {
+    pub id: str
+    pub name: str
+    /// It was there already, and nothing was written.
+    pub known: bool = false
+    pub rows: u64 = 0
+    /// Names that differ from the ones the store has. The store's stay.
+    pub notes: Vec<str> = []
+}
+
+/// Brings in a session from the text of a file, all of it or nothing. `idle` ends a session that was still under
+/// way when it was written, after its last ore: it does not go on here.
+pub fn import_text(text: [u8], idle: i64) -> Imported needs { sql.Db } fails { sql.Error, store.Refused } {
+    let bytes = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { text[3..] } else { text }
+    let cover = std.json.decode_bytes<Cover>(bytes) catch { b => fail store.Refused { reason: "This is not a session file: ${b.format()}." } }
+    let .Some(label) = cover._manifest else { fail store.Refused { reason: "This is not a file with a session of EVE Dashboard." } }
+    if label.format != FORMAT { fail store.Refused { reason: "This is not a file with a session of EVE Dashboard." } }
+    if label.schema_version > FILE_VERSION { fail store.Refused { reason: "A newer version of EVE Dashboard wrote this file. Please update first." } }
+    if label.schema_version < 1 { fail store.Refused { reason: "The file does not say which version it is." } }
+    let f = std.json.decode_bytes<File>(bytes) catch { b => fail store.Refused { reason: "The file is damaged: ${b.format()}." } }
+    if f.session.len() != 1 { fail store.Refused { reason: "The file holds ${f.session.len()} sessions instead of one." } }
+    sql.tx_with(.Immediate) { tx => provide { sql.InTx(tx.id()) } { write_in(f, idle)? } }?
+}
+
+/// The file's own id. Files from before there were such ids get the one the session would have had, which only
+/// its name and its first moment decide.
+fn id_in(f: File) -> str fails { store.Refused } {
+    let own = f.session[0].session_id.text
+    if core.is_session_id(own) { return own.clone() }
+    if f.session_time.is_empty() { fail store.Refused { reason: "The file does not say when the session was." } }
+    let first: u64 = 0
+    for i in 0..f.session_time.len() { if f.session_time[i].session_time_id < f.session_time[first].session_time_id { first = i } }
+    core.session_id(f.session[0].name, f.session_time[first].start_time)
+}
+
+fn write_in(f: File, idle: i64) -> Imported needs { sql.Db } fails { sql.Error, store.Refused } {
+    let s = f.session[0]
+    let id = id_in(f)?
+    let out = Imported { id: id.clone(), name: s.name.clone() }
+    if has_session(id)? { out.known = true; return move out }
+    let _ = sql"INSERT INTO session (session_id, name, notes, archived, merged_into) VALUES ($id, ${s.name}, ${s.notes}, ${if s.archived { 1i64 } else { 0i64 }}, ${s.merged_into})".exec()?
+    for t in f.session_time { let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, ${t.start_time}, ${t.stop_time}, ${t.is_pause})".exec()? }
+    for p in f.pilot {
+        let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES (${p.pilot_id}, ${p.name})".exec()?
+        let here = sql"SELECT name FROM pilot WHERE pilot_id = ${p.pilot_id}".scalar<str>()?
+        if here != p.name { out.notes.push("the pilot ${p.name} is $here here") }
+    }
+    for m in f.session_pilot { let _ = sql"INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ($id, ${m.pilot_id}, ${m.role})".exec()? }
+    for l in f.log { let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ($id, ${l.pilot_id}, ${l.eve_timestamp}, ${l.event_kind}, ${l.type_id}, ${l.units}, ${l.volume_m3}, ${l.role})".exec()? }
+    out.rows = f.log.len()
+    for x in f.market_stations {
+        let _ = sql"INSERT OR IGNORE INTO market_stations (station_id, system_name, station_name, region_id, region_name) VALUES (${x.station_id}, ${x.system_name}, ${x.station_name}, ${x.region_id}, ${x.region_name})".exec()?
+        let here = sql"SELECT system_name || ' ' || station_name FROM market_stations WHERE station_id = ${x.station_id}".scalar<str>()?
+        let named = "${x.system_name} ${x.station_name}"
+        if here != named { out.notes.push("the station $named is $here here") }
+    }
+    for d in f.market_data { let _ = sql"INSERT INTO market_data (type_id, station_id, session_id, fetched_at, isk_buy, isk_sell) VALUES (${d.type_id}, ${d.station_id}, $id, ${d.fetched_at}, ${d.isk_buy}, ${d.isk_sell})".exec()? }
+    end_open(id, idle)?
+    move out
+}
+
+/// Nobody records an imported session any more.
+fn end_open(id: str, idle: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM session_time WHERE session_id = $id AND stop_time IS NULL AND is_pause = 1".exec()?
+    let open = sql"SELECT MAX(start_time) FROM session_time WHERE session_id = $id AND stop_time IS NULL".scalar<Option<str>>()?
+    let .Some(start) = store.moment_of(open)? else { return }
+    let last = store.moment_of(sql"SELECT MAX(eve_timestamp) FROM log WHERE session_id = $id AND event_kind IN ('Tick', 'Crit')".scalar<Option<str>>()?)? ?? start
+    let _ = sql"UPDATE session_time SET stop_time = ${core.iso(std.num.max(start, last + idle))} WHERE session_id = $id AND stop_time IS NULL".exec()?
+}

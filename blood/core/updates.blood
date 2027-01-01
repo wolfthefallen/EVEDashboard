@@ -1,0 +1,36 @@
+/// Is a release newer than the running app?
+namespace core
+
+/// True when `tag` names a higher major.minor.patch than `running`. A leading `v` and anything from the
+/// first `-` or `+` on are ignored. A tag that is not a version is never newer.
+/// Only for a running trial version such as `0.2.0-beta.1` the finished `v0.2.0` is newer too.
+pub fn is_newer(running: str, tag: str) -> bool {
+    let .Some(have) = version(running) else { return false }
+    let .Some(offered) = version(tag) else { return false }
+    for i in 0..3 {
+        if offered[i] != have[i] { return offered[i] > have[i] }
+    }
+    running.contains("-") && !tag.contains("-")
+}
+
+fn version(text: str) -> Option<[u64; 3]> {
+    let t = std.bytes.of_str(text.trim())
+    let from: u64 = if t.len() > 0 && (t[0] == 'v' || t[0] == 'V') { 1 } else { 0 }
+    let out: [u64; 3] = [0, 0, 0]
+    let part: u64 = 0
+    let width: u64 = 0
+    for i in from..t.len() {
+        let c = t[i]
+        if c == '-' || c == '+' { break }
+        if c == '.' {
+            if width == 0 || part == 3 { return .None }
+            part += 1
+            width = 0
+        } else {
+            if c < '0' || c > '9' || width == 9 { return .None }
+            width += 1
+            if part < 3 { out[part] = out[part] * 10 + (c - '0').to_u64() }
+        }
+    }
+    if part == 0 || width == 0 { .None } else { .Some(out) }
+}

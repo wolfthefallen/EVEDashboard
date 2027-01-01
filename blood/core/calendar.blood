@@ -1,0 +1,19 @@
+/// Days as a calendar shows them. A day is counted from 1970-01-01, as `day_number` does.
+namespace core
+
+/// The day a year begins on.
+pub fn year_start(year: i64) -> i64 { if year < 1970 || year > 9999 { 0 } else { day_number(moment(year.to_u64(), 1, 1, 0, 0, 0) ?? 0) } }
+
+/// The day a month begins on. Months are counted on through the years: January 1970 is month 0.
+pub fn month_start(month: i64) -> i64 {
+    if month < 0 || month > 96_000 { return 0 }
+    day_number(moment((1970 + month / 12).to_u64(), (month % 12 + 1).to_u64(), 1, 0, 0, 0) ?? 0)
+}
+
+pub fn year_of(day: i64) -> i64 { field(iso_day(day), 0, 4).to_i64() }
+
+/// The month of a day, as `month_start` counts them.
+pub fn month_at(day: i64) -> i64 { (year_of(day) - 1970) * 12 + field(iso_day(day), 5, 7).to_i64() - 1 }
+
+/// 0 for Monday to 6 for Sunday. 1970 began on a Thursday.
+pub fn weekday(day: i64) -> i64 { ((day + 3) % 7 + 7) % 7 }

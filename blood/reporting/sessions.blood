@@ -1,0 +1,149 @@
+/// The list of saved sessions, and what one or many of them come to.
+namespace reporting
+
+/// A session as the list shows it before its totals are known.
+@derive(Eq)
+pub struct Listed {
+    pub id: str
+    pub name: str
+    /// When its first run began, or 0 without any.
+    pub start: i64
+    pub pilots: u64
+    /// Its pilots' names, one after the other.
+    pub who: str
+    /// It went into a combined session. Such a one never counts for All time: its ore is in the combined one.
+    pub archived: bool
+    /// The combined session it went into, or empty.
+    pub merged_into: str
+}
+
+@derive(sql.Row)
+struct ListedRow { id: str, name: str, start: Option<str>, pilots: i64, who: Option<str>, archived: i64, merged_into: Option<str> }
+
+/// Every session, archived ones included, the newest first. Fast: it reads none of what was mined.
+pub fn list_sessions() -> Vec<Listed> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Listed> = []
+    for r in sql"SELECT s.session_id AS id, s.name AS name, (SELECT MIN(t.start_time) FROM session_time t WHERE t.session_id = s.session_id AND t.is_pause = 0) AS start, (SELECT COUNT(*) FROM session_pilot sp WHERE sp.session_id = s.session_id) AS pilots, (SELECT group_concat(p.name, ' ') FROM session_pilot sp JOIN pilot p ON p.pilot_id = sp.pilot_id WHERE sp.session_id = s.session_id) AS who, s.archived AS archived, s.merged_into AS merged_into FROM session s ORDER BY start DESC, s.session_id".query_as<ListedRow>()? {
+        let start = 0
+        if r.start is .Some(t) { start = core.parse_iso(t) catch { _ => fail sql.Error.Decode } }
+        out.push(Listed { id: r.id.clone(), name: r.name.clone(), start, pilots: r.pilots.to_u64(), who: r.who.clone() ?? "", archived: r.archived != 0, merged_into: r.merged_into.clone() ?? "" })
+    }
+    move out
+}
+
+/// What a session, or several together, come to.
+pub struct Total {
+    pub secs: f64 = 0.0
+    pub mined: core.Mined = core.Mined {}
+    pub worth: core.Worth = core.Worth {}
+    /// Every ore in it, by type id.
+    pub ores: Vec<i64> = []
+}
+
+/// The totals of a session whose worth has been worked out.
+pub fn total_of(s: core.SessionStats) -> Total {
+    let ores: Vec<i64> = []
+    for p in s.pilots { for o in p.ores { if !ores.contains(o.type_id) { ores.push(o.type_id) } } }
+    Total { secs: s.active, mined: s.mined, worth: core.Worth { isk: s.worth.isk, crits: s.worth.crits, refined: s.worth.refined.clone() }, ores: move ores }
+}
+
+/// Several sessions as one. Each keeps the prices it was valued at. A rate of the whole divides everything
+/// mined by all the time together; it is not the average of the rates.
+pub fn together(list: [Total]) -> Total {
+    let out = Total {}
+    for t in list {
+        out.secs += t.secs
+        out.mined.m3 += t.mined.m3
+        out.mined.crit_m3 += t.mined.crit_m3
+        out.mined.crits += t.mined.crits
+        out.mined.ticks += t.mined.ticks
+        out.worth.isk += t.worth.isk
+        out.worth.crits += t.worth.crits
+        for o in t.ores { if !out.ores.contains(o) { out.ores.push(o) } }
+    }
+    out.worth.refined = core.sum_refined([t.worth.refined.clone() for t in list])
+    move out
+}
+
+/// One session, valued at the prices it has kept. One that still runs counts up to `now`.
+pub fn session(id: str, game: core.GameData, mode: core.PriceMode, refining_yield: f64, now: i64) -> core.SessionStats needs { sql.Db, std.Log } fails { sql.Error } {
+    let t = store.Tally.new(id, false)
+    t.read()?
+    session_from(t, game, mode, refining_yield, now)?
+}
+
+/// The same for a session whose rows have been read.
+pub fn session_from(t: store.Tally, game: core.GameData, mode: core.PriceMode, refining_yield: f64, now: i64) -> core.SessionStats needs { sql.Db, std.Log } fails { sql.Error } {
+    let stats = t.stats(now)?
+    market.price_session(mut stats, game, mode, refining_yield)?
+    move stats
+}
+
+/// How much of one ore was mined and what it is worth.
+@derive(Eq)
+pub struct OreLine { pub type_id: i64, pub name: str, pub units: i64, pub m3: f64, pub isk: f64 }
+
+/// The ores of each pilot of `s`, in the order of its pilots.
+pub fn ores_of(s: core.SessionStats, game: core.GameData, mode: core.PriceMode, refining_yield: f64) -> Vec<Vec<OreLine>> needs { sql.Db } fails { sql.Error } {
+    let book = market.read_book(s.id, market.materials_of(total_of(s).ores, game), mode)?
+    let out: Vec<Vec<OreLine>> = []
+    for p in s.pilots {
+        let lines: Vec<OreLine> = []
+        for o in p.ores {
+            let name = if game.ore(o.type_id) is .Some(q) { q.name.clone() } else { "#${o.type_id}" }
+            lines.push(OreLine { type_id: o.type_id, name: move name, units: o.units, m3: o.m3, isk: market.worth([o], game, book, refining_yield).isk })
+        }
+        out.push(sum_ores([lines]))
+    }
+    move out
+}
+
+/// Several pilots' ores together, the largest volume first. Their ISK adds up to the ISK of those pilots,
+/// because it is never refined again as one heap.
+pub fn sum_ores(lists: [Vec<OreLine>]) -> Vec<OreLine> {
+    let out: Vec<OreLine> = []
+    let at: Map<i64, u64> = Map.new()
+    for list in lists {
+        for l in list {
+            if at.lookup(l.type_id) is .Some(i) {
+                out[i].units += l.units
+                out[i].m3 += l.m3
+                out[i].isk += l.isk
+            } else {
+                let _ = at.insert(l.type_id, out.len())
+                out.push(l.clone())
+            }
+        }
+    }
+    out.sort_by { a, b => if a.m3 > b.m3 { .Less } else if a.m3 < b.m3 { .Greater } else { a.type_id.cmp(b.type_id) } }
+    move out
+}
+
+/// The ISK of one calendar month in EVE's time.
+@derive(Copy, Eq)
+pub struct Month { pub year: i64, pub month: i64, pub isk: f64 }
+
+/// The last `count` months up to the one of the newest session, oldest first. A session counts for the month
+/// it began in; a month without any is there with nothing.
+pub fn by_month(list: [(i64, f64)], count: u64) -> Vec<Month> {
+    let last: i64 = 0
+    for (start, _) in list { let m = month_number(start); if m > last { last = m } }
+    if last == 0 { return [] }
+    let out: Vec<Month> = []
+    for i in 0..count {
+        let n = last - (count - 1 - i).to_i64()
+        let sum = 0.0
+        for (start, isk) in list { if month_number(start) == n { sum += isk } }
+        out.push(Month { year: n / 12, month: n % 12 + 1, isk: sum })
+    }
+    move out
+}
+
+fn month_number(at: i64) -> i64 {
+    if at <= 0 { return 0 }
+    let text = core.iso_day(core.day_number(at))
+    let b = std.bytes.of_str(text)
+    let y = core.digits(b, 0, 4) ?? 0
+    let m = core.digits(b, 5, 7) ?? 1
+    (y * 12 + m - 1).to_i64()
+}

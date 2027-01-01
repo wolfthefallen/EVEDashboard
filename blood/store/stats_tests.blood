@@ -1,0 +1,167 @@
+namespace store
+
+/// A session from 10:00 to 11:00 with a pause from 10:20 to 10:30, and pilots 1 to 4 in four roles.
+fn hour_session(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, 'Test')".exec()?
+    for (from, to, pause) in [("10:00", "10:20", 0i64), ("10:20", "10:30", 1), ("10:30", "11:00", 0)] {
+        let _ = sql.exec("INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ('$id', '2026-05-05T$from:00.000Z', '2026-05-05T$to:00.000Z', $pause)", [])?
+    }
+    for (pilot, role) in [(1i64, "Miner"), (2, "Booster"), (3, "Cyno"), (4, "Combat")] {
+        let _ = sql.exec("INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES ($pilot, 'Pilot $pilot')", [])?
+        let _ = sql.exec("INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ('$id', $pilot, '$role')", [])?
+    }
+}
+
+fn mined(id: str, pilot: i64, minute: i64, kind: str, type_id: i64, units: i64, m3: f64, role: str) needs { sql.Db } fails { sql.Error } {
+    let at = core.iso((core.moment(2026, 5, 5, 10, 0, 0) ?? 0) + minute * core.MINUTE_MS)
+    let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ($id, $pilot, $at, $kind, $type_id, $units, $m3, $role)".exec()?
+}
+
+fn noon() -> i64 { core.moment(2026, 5, 5, 12, 0, 0) ?? 0 }
+
+fn close_to(a: f64, b: f64) -> bool { a > b - 0.001 && a < b + 0.001 }
+
+test "an unknown session is zeros and a warning, whatever other sessions hold" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        mined("a", 1, 5, "Tick", 34, 100, 10.0, "Miner")?
+        let s = session_stats("nobody", noon())?
+        assert s.id == "nobody" && s.active == 0.0 && s.mined == core.Mined {} && s.pilots.is_empty()
+        assert core.LogKept.lines().len() == 1
+    }
+}
+
+test "a session without ore lists its pilots with zeros" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        let s = session_stats("a", noon())?
+        assert s.pilots.len() == 4 && s.mined == core.Mined {}
+        for p in s.pilots { assert p.mined == core.Mined {} && p.last is .None && p.ores.is_empty() }
+        assert std.text.join([core.role_text(p.pilot.role) for p in s.pilots], " ") == "Miner Booster Cyno Combat"
+        assert s.pilots[0].pilot.name == "Pilot 1"
+    }
+}
+
+test "active time leaves out pauses, and an open stretch counts up to now" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        assert close_to(session_stats("a", noon())?.active, 3000.0)
+        let _ = sql"INSERT INTO session_time (session_id, start_time, is_pause) VALUES ('a', '2026-05-05T11:50:00.000Z', 0)".exec()?
+        assert close_to(session_stats("a", noon())?.active, 3600.0)
+        assert close_to(session_stats("a", noon() + core.MINUTE_MS)?.active, 3660.0)
+        let _ = sql"INSERT INTO session (session_id, name) VALUES ('b', 'No time')".exec()?
+        let b = session_stats("b", noon())?
+        assert b.active == 0.0 && core.per_second(5.0, b.active) == 0.0
+    }
+}
+
+test "ore, criticals and cycles add up for the session and for each pilot" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        hour_session("b")?
+        mined("a", 1, 5, "Tick", 34, 100, 10.0, "Miner")?
+        mined("a", 1, 6, "Tick", 35, 50, 5.0, "Miner")?
+        mined("a", 1, 6, "Crit", 34, 30, 3.0, "Miner")?
+        mined("a", 1, 7, "Tick", 34, 100, 10.0, "Miner")?
+        mined("a", 2, 9, "Tick", 34, 20, 2.0, "Booster")?
+        mined("b", 1, 5, "Tick", 34, 999, 99.9, "Miner")?
+        // Ore lost from the rock belongs to nobody.
+        let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, units) VALUES ('a', 1, '2026-05-05T10:08:00.000Z', 'Residue', 40)".exec()?
+        let s = session_stats("a", noon())?
+        assert s.mined == core.Mined { m3: 30.0, crit_m3: 3.0, crits: 1, ticks: 4 }
+        assert s.mined.crit_chance() == 0.2
+        let one = s.pilots[0].clone()
+        assert one.mined == core.Mined { m3: 28.0, crit_m3: 3.0, crits: 1, ticks: 3 }
+        assert one.ores.len() == 2 && one.ores[0] == core.OreUnits { type_id: 34, units: 230, crits: 30, m3: one.ores[0].m3 }
+        assert one.ores[1] == core.OreUnits { type_id: 35, units: 50, crits: 0, m3: one.ores[1].m3 }
+        assert one.ores[0].m3 + one.ores[1].m3 == 28.0 && one.ores[1].m3 > 0.0
+        assert one.last == .Some(noon() - 112 * core.MINUTE_MS)
+        // A pilot's rate is by the session's time, not by their own first and last line.
+        assert close_to(core.per_second(one.mined.m3, s.active) * 3000.0, 28.0)
+    }
+}
+
+test "a Cyno and a Combat pilot never count, a Booster only once they mined something" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        mined("a", 1, 5, "Tick", 34, 100, 10.0, "Miner")?
+        mined("a", 3, 5, "Tick", 34, 100, 10.0, "Cyno")?
+        mined("a", 4, 5, "Crit", 34, 100, 10.0, "Combat")?
+        mined("a", 2, 5, "Tick", 34, 0, 0.0, "Booster")?
+        let before = session_stats("a", noon())?
+        assert before.mined == core.Mined { m3: 10.0, crit_m3: 0.0, crits: 0, ticks: 1 }
+        assert before.pilots[1].mined.ticks == 0 && before.pilots[2].mined == core.Mined {}
+        mined("a", 2, 6, "Tick", 34, 50, 5.0, "Booster")?
+        let after = session_stats("a", noon())?
+        assert after.mined.m3 == 15.0 && after.mined.ticks == 3
+        assert after.pilots[1].mined.ticks == 2
+    }
+}
+
+test "ore keeps the role it was mined in when the pilot's role changes" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        mined("a", 1, 5, "Tick", 34, 100, 10.0, "Miner")?
+        mined("a", 1, 6, "Tick", 34, 100, 10.0, "Cyno")?
+        let _ = sql"UPDATE session_pilot SET role = 'Cyno' WHERE pilot_id = 1".exec()?
+        let s = session_stats("a", noon())?
+        assert s.mined.m3 == 10.0 && s.pilots[0].mined.m3 == 10.0
+        assert s.pilots[0].pilot.role is .Cyno
+    }
+}
+
+test "a session's runs, pauses and minutes come back in order" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        let ten = core.moment(2026, 5, 5, 10, 0, 0) ?? 0
+        let list = stretches("a")?
+        assert list.len() == 3 && list[0] == core.Stretch { start: ten, stop: .Some(ten + 20 * core.MINUTE_MS) } && list[1].pause
+        let _ = sql"INSERT INTO session_time (session_id, start_time, is_pause) VALUES ('a', '2026-05-05T11:50:00.000Z', 0)".exec()?
+        assert stretches("a")?[3].stop is .None && stretches("b")?.is_empty()
+        mined("a", 1, 5, "Tick", 34, 100, 10.0, "Miner")?
+        mined("a", 1, 5, "Crit", 34, 100, 5.0, "Miner")?
+        mined("a", 1, 7, "Tick", 34, 100, 10.0, "Miner")?
+        // Residue is nobody's ore, and a Cyno never counts.
+        mined("a", 1, 8, "Residue", 34, 100, 10.0, "Miner")?
+        mined("a", 3, 5, "Tick", 34, 100, 10.0, "Cyno")?
+        let t = Tally.new("a", true)
+        t.read()?
+        assert t.by_minute() == [core.MinuteOre { pilot: 1, at: ten + 5 * core.MINUTE_MS, m3: 15.0 }, core.MinuteOre { pilot: 1, at: ten + 7 * core.MINUTE_MS, m3: 10.0 }]
+    }
+}
+
+test "reading a session as it grows gives the same as reading it at the end" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        hour_session("a")?
+        hour_session("b")?
+        let t = Tally.new("a", true)
+        t.read()?
+        for i in 0..60i64 {
+            let (pilot, role) = match i % 5 { 0 => (2i64, "Booster"), 1 => (3i64, "Cyno"), 2 => (4i64, "Combat"), _ => (1i64, "Miner") }
+            // Not always in the order of time, and with rows of another session between them.
+            mined("a", pilot, (i * 7) % 50, if i % 3 == 0 { "Crit" } else if i % 7 == 0 { "Residue" } else { "Tick" }, 34 + i % 2, 10 + i, if role == "Booster" && i < 30 { 0.0 } else { i.to_f64() / 4.0 }, role)?
+            mined("b", 1, i % 50, "Tick", 34, 5, 1.0, "Miner")?
+            if i % 4 != 0 { t.read()? }
+            if i % 4 == 0 { continue }
+            let whole = Tally.new("a", true)
+            whole.read()?
+            let (x, y) = (t.stats(noon())?, whole.stats(noon())?)
+            assert close_to(x.mined.m3, y.mined.m3) && close_to(x.mined.crit_m3, y.mined.crit_m3) && x.mined.ticks == y.mined.ticks && x.mined.crits == y.mined.crits
+            assert x.pilots.len() == 4 && y.pilots.len() == 4
+            for n in 0..4u64 {
+                let (p, q) = (x.pilots[n].clone(), y.pilots[n].clone())
+                assert p.last == q.last && close_to(p.mined.m3, q.mined.m3) && p.ores.len() == q.ores.len()
+                for k in 0..p.ores.len() { let (o, u) = (p.ores[k], q.ores[k]); assert o.type_id == u.type_id && o.units == u.units && o.crits == u.crits && close_to(o.m3, u.m3) }
+            }
+            assert t.by_minute().len() == whole.by_minute().len()
+        }
+    }
+}

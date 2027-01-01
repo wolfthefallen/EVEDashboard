@@ -1,0 +1,41 @@
+/// When saved sessions ran and who was in them.
+namespace store
+
+@derive(sql.Row)
+struct SpanRow { id: str, name: str, start: str, stop: Option<str>, open: i64 }
+
+@derive(sql.Row)
+struct MemberRow { id: i64, name: str, role: str }
+
+/// Every session that is not archived, the earliest first. One that is still under way lasts until `now`.
+pub fn saved_spans(now: i64) -> Vec<core.SavedSpan> needs { sql.Db, std.Log } fails { sql.Error } {
+    let out: Vec<core.SavedSpan> = []
+    for r in sql"SELECT s.session_id AS id, s.name AS name, MIN(t.start_time) AS start, MAX(t.stop_time) AS stop, SUM(t.stop_time IS NULL) AS open FROM session s JOIN session_time t ON t.session_id = s.session_id WHERE s.archived = 0 GROUP BY s.session_id, s.name".query_as<SpanRow>()? {
+        let start = moment_of(.Some(r.start.clone()))? ?? 0
+        let stop = if r.open > 0 { now } else { moment_of(r.stop)? ?? start }
+        if stop < start {
+            std.Log.warn("The session ${r.name} ends before it begins. It is taken as a moment.")
+            stop = start
+        }
+        out.push(core.SavedSpan { id: r.id.clone(), name: r.name.clone(), time: core.Span { start, stop }, pilots: members_of(r.id)?, open: r.open > 0 })
+    }
+    out.sort_by { a, b => if a.time.start == b.time.start { std.text.cmp(a.id, b.id) } else { a.time.start.cmp(b.time.start) } }
+    move out
+}
+
+/// Who was in a session, lowest id first.
+pub fn members_of(id: str) -> Vec<core.Pilot> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<core.Pilot> = []
+    for m in sql"SELECT sp.pilot_id AS id, p.name AS name, sp.role AS role FROM session_pilot sp JOIN pilot p ON p.pilot_id = sp.pilot_id WHERE sp.session_id = $id ORDER BY sp.pilot_id".query_as<MemberRow>()? {
+        let .Some(role) = core.role_from(m.role) else { fail sql.Error.Decode }
+        out.push(core.Pilot { id: m.id, name: m.name.clone(), role })
+    }
+    move out
+}
+
+/// Before a session is added by hand: lines from before today stay out of an empty store. The next start would
+/// otherwise go on from the added session and bring in everything mined since.
+pub fn keep_past_closed(now: i64) needs { sql.Db } fails { sql.Error } {
+    if marks()? is .Some(_) { return }
+    write_setting(CATCH_UP_AFTER, core.iso(core.day_number(now) * core.DAY_MS - 1))?
+}

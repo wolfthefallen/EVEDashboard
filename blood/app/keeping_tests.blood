@@ -1,0 +1,124 @@
+namespace evedashboard
+
+/// The channels of the store task, for calling its work directly.
+linear struct Lines { asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>, orders: std.sync.Channel<Order> }
+
+fn Lines.new() -> Lines { Lines { asks: std.sync.Channel.unbounded<Ask>(), past: std.sync.Channel.unbounded<PastAsk>(), news: std.sync.Channel.unbounded<News>(), orders: std.sync.Channel.unbounded<Order>() } }
+
+fn Lines.release(move x: Lines) {
+    let Lines { asks, past, news, orders } = move x
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move past)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move orders)
+}
+
+/// Does one piece of work and gives the line the user reads.
+fn Lines.told(x: Lines, mut e: Engine, mut r: Round, move w: Work) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, std.Log } {
+    e.work(move w, mut r, x.asks, x.past, x.news)
+    let all: Vec<News> = []
+    let _ = x.news.drain(mut all)
+    for n in all { if n is .Bar(b) { return b.text.clone() } }
+    ""
+}
+
+test "a session is exported, deleted, imported and combined, and the user reads what happened" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        store.seed_stations()?
+        small_session()?
+        let _ = sql"UPDATE session_time SET stop_time = '2026-05-05T10:40:00.000Z' WHERE stop_time IS NULL".exec()?
+        let dir = std.r#test.TempDir.with_prefix("files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "s.json")
+        let e = Engine.new("", "")?
+        e.game = small_game()
+        let r = Round {}
+        let x = Lines.new()
+        defer Lines.release(move x)
+        let out = x.told(mut e, mut r, .Export { id: "s", path: path.clone() })
+        let gone = x.told(mut e, mut r, .Delete("s"))
+        let twice = x.told(mut e, mut r, .Delete("s"))
+        r.show = ""
+        let back = x.told(mut e, mut r, .Import(path.clone()))
+        let shown = r.show.clone()
+        let again = x.told(mut e, mut r, .Import(path.clone()))
+        let nothing = x.told(mut e, mut r, .Import(std.path.join(dir.path(), "none.json")))
+        let few = x.told(mut e, mut r, .Combine([shown.clone()]))
+        // The same time and the same pilots under another name.
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text.replace("\"name\": \"Test\"", "\"name\": \"Twin\"")))?
+        let twin = x.told(mut e, mut r, .Import(path.clone()))
+        let both = [i.clone() for i in sql.column<str>(sql"SELECT session_id FROM session")?]
+        let one = x.told(mut e, mut r, .Combine(move both))
+        let made = r.show.clone()
+        let undone = x.told(mut e, mut r, .Delete(made))
+        assert out == "Exported 'Test' to $path." && gone == "Deleted 'Test'." && twice == "Nothing was deleted. The session is not there any more."
+        assert back == "Imported 'Test'." && !shown.is_empty() && again == "That session is here already, as 'Test'."
+        assert nothing.starts_with("Nothing was imported. Windows could not use the file") && few == "Nothing was combined. It takes two sessions or more to combine them."
+        assert twin == "Imported 'Twin'. Please note: the same pilots mined at the same time in 'Test', so that ore counts twice."
+        assert one.starts_with("Combined 2 sessions into '") && undone.ends_with("The 2 sessions that went into it are back.")
+        // All of them wait for prices, and those that are gone are passed over.
+        assert wanted()?.len() == 3 && r.stale
+    }
+}
+
+test "adding waits until the app has caught up, and the rest does not" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        assert !Engine.new("", "")?.settled()
+        assert Engine { dir: "", logs: "", settings: store.Settings {}, watch: Watch { trouble: "no folder" } }.settled()
+        assert Work.Import("x").waits() && Work.ReadPast.waits() && Work.Delete("x").waits() && !Work.StopPast.waits() && !(Work.Export { id: "x", path: "y" }).waits()
+    }
+}
+
+/// One line of ore on a day in May 2026.
+fn ore_line(day: u64, minute: u64, pilot: i64) -> core.MiningEvent { core.MiningEvent { kind: .Tick, at: core.moment(2026, 5, day, 10, minute, 0) ?? 0, pilot, ore: "", type_id: .Some(1230), units: 10 } }
+
+test "one day that fails does not keep the others, and the store is told when all are through" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        store.seed_stations()?
+        let e = Engine.new("", "")?
+        e.game = small_game()
+        let r = Round {}
+        let x = Lines.new()
+        defer Lines.release(move x)
+        let lib = Library { events: [ore_line(5, 0, 7), ore_line(6, 0, 7), ore_line(7, 0, 7)], until: core.moment(2026, 6, 1, 0, 0, 0) ?? 0 }
+        let days = days_from(lib.plan([], 5, false), lib.events)
+        // The answers are there before the questions, so one task can play both.
+        for _ in 0..2u64 { let _ = x.past.send(.Went) }
+        let went = lib.build([], 5, Picks { days: [days[0].day, days[2].day], each: true, merge: false }, x.past, x.orders, x.news)
+        let orders: Vec<Order> = []
+        let _ = x.orders.drain(mut orders)
+        let sent = orders.len()
+        // Somebody mined in no known role is a request the store refuses.
+        let _ = x.told(mut e, mut r, .Make(sessionio.Request { name: "", window: core.Span { start: 0, stop: 0 }, roster: [], idle_minutes: 5 }))
+        for o in move orders { if move o is .Work(w) { let _ = x.told(mut e, mut r, move w) } }
+        let result = r.result.clone()
+        let after = days_from(lib.plan(store.saved_spans(wall_ms())?, 5, false), lib.events)
+        let merged = days_from(lib.plan(store.saved_spans(wall_ms())?, 5, true), lib.events)
+        // Cancelled while the first is made: no second one.
+        let answers: Vec<PastAsk> = []
+        let _ = x.past.drain(mut answers)
+        let _ = x.past.send(.Stop)
+        let _ = x.past.send(.Went)
+        let _ = lib.build([], 5, Picks { days: [d.day for d in days], each: true, merge: false }, x.past, x.orders, x.news)
+        let left: Vec<Order> = []
+        let _ = x.orders.drain(mut left)
+        let stopped = left.len() == 2 && left[1] is .Work(.MadeAll { of: 3, stopped: true })
+        assert days.len() == 3 && days[1].pilots == 1 && went && sent == 3 && stopped
+        assert result.made == 2 && result.rows == 2 && result.of == 2 && result.failed.len() == 1
+        assert std.text.join([ "${d.saved}" for d in after], " ") == "true false true" && std.text.join([ "${d.saved}" for d in merged], " ") == "true false true"
+        assert sql"SELECT group_concat(name, '; ') FROM session".scalar<str>()? == "2026-05-05 Tue history; 2026-05-07 Thu history"
+    }
+}
+
+test "a day of ice alone, which nobody records, is no day to build" {
+    let ice = ore_line(6, 0, 7)
+    ice.type_id = .None
+    ice.ore = "Friable Volatile Ice"
+    let lib = Library { until: core.moment(2026, 6, 1, 0, 0, 0) ?? 0 }
+    lib.keep([ore_line(5, 0, 7), ice])
+    assert lib.events.len() == 1 && days_from(lib.plan([], 5, false), lib.events).len() == 1
+}

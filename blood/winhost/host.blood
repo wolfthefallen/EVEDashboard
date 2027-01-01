@@ -1,0 +1,194 @@
+/// Windows helpers. Each wrapper turns C's lengths and flags into ordinary Blood values.
+namespace winhost
+
+/// The C side, in `host.c`.
+pub shareable extern service Native {
+    fn marker() -> i32 = "wh_marker"
+    fn asset_len(which: i32) -> u64 = "wh_asset_len"
+    fn asset_copy(which: i32, mut into: [u8]) -> i32 = "wh_asset_copy"
+    fn disk_free(folder: [u8]) -> i64 = "wh_disk_free"
+    fn documents_folder(mut into: [u8]) -> i32 = "wh_documents_folder"
+    fn window_place(title: [u8], mut into: [i32]) -> i32 = "wh_window_place"
+    fn window_restore(title: [u8], x: i32, y: i32, w: i32, h: i32, maximised: i32) -> i32 = "wh_window_restore"
+    fn window_front(title: [u8]) -> i32 = "wh_window_front"
+    fn system_dpi() -> i32 = "wh_system_dpi"
+    fn pick(kind: i32, owner: [u8], title: [u8], ext: [u8], name: [u8], mut into: [u8]) -> i32 = "wh_pick"
+    fn play_wav(which: i32, volume: i32) -> i32 = "wh_play_wav"
+    fn tray_show(tip: [u8], folder: [u8]) -> i32 = "wh_tray_show"
+    fn tray_tip(tip: [u8]) -> i32 = "wh_tray_tip"
+    fn tray_say(title: [u8], text: [u8]) -> i32 = "wh_tray_say"
+    fn tray_asked() -> i32 = "wh_tray_asked"
+    fn tray_ending() -> i32 = "wh_tray_ending"
+    fn tray_saved() -> () = "wh_tray_saved"
+    fn tray_remove() -> () = "wh_tray_remove"
+    fn wake_other(folder: [u8]) -> i32 = "wh_wake_other"
+    fn trim() -> i32 = "wh_trim"
+    fn clipboard_text(mut out: [u8]) -> i32 = "wh_clipboard_text"
+    fn open(what: [u8]) -> i32 = "wh_open"
+    fn registry_file(path: [u8]) -> i32 = "wh_registry_file"
+    fn autostart() -> i32 = "wh_autostart"
+    fn set_autostart(on: i32) -> i32 = "wh_set_autostart"
+    fn http_get(url: [u8], agent: [u8], headers: [u8], mut into: [u8], mut warning: [u8], mut status: i32) -> i64 = "wh_http_get"
+    fn http_length(url: [u8], agent: [u8], mut status: i32) -> i64 = "wh_http_length"
+    fn http_save(url: [u8], agent: [u8], path: [u8], mut status: i32) -> i64 = "wh_http_save"
+    fn http_stop() -> () = "wh_http_stop"
+}
+
+/// A file carried inside the exe.
+@derive(Copy, Eq)
+pub enum Asset { GameData, MinersStopped, MiningDetected }
+
+fn Asset.index(a: Asset) -> i32 {
+    match a { .GameData => 0, .MinersStopped => 1, .MiningDetected => 2 }
+}
+
+/// The bytes of a file carried inside the exe.
+pub fn asset(a: Asset) -> Vec<u8> needs { Native } {
+    let out: Vec<u8> = Vec.filled(Native.asset_len(a.index()), 0u8)
+    let copied = Native.asset_copy(a.index(), mut out)
+    assert copied == 1
+    move out
+}
+
+/// Free bytes on the disk a folder is on. `.None` if Windows will not say.
+pub fn disk_free(folder: str) -> Option<u64> needs { Native } {
+    let n = Native.disk_free(std.bytes.of_str(folder))
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+/// The user's Documents folder, wherever they moved it. `.None` if Windows will not say.
+pub fn documents() -> Option<str> needs { Native } {
+    let into: Vec<u8> = Vec.filled(2048, 0u8)
+    let n = Native.documents_folder(mut into)
+    path_of(into, n)
+}
+
+/// C answers with a length, so a path that did not fit is as unusable as none at all.
+fn path_of(into: Vec<u8>, n: i32) -> Option<str> {
+    if n <= 0 || n.to_u64() >= into.len() { return .None }
+    let made = try std.text.from_utf8_slice(into[0..n.to_u64()])
+    made.ok()
+}
+
+/// What a file dialog is for.
+@derive(Copy, Eq)
+pub enum Pick { OpenFile, Folder, SaveFile }
+
+/// How a file dialog looks. `owner` is the title of the window it opens on, `ext` an extension without
+/// the dot or empty for any file, and `name` the file name it starts with.
+pub struct Dialog { pub owner: str, pub title: str, pub ext: str = "", pub name: str = "" }
+
+/// Asks for a file or folder with Windows' own dialog. Waits for the user; `.None` when they cancel.
+pub fn pick(kind: Pick, d: Dialog) -> Option<str> needs { Native } {
+    let into: Vec<u8> = Vec.filled(4096, 0u8)
+    let k: i32 = match kind { .OpenFile => 0, .Folder => 1, .SaveFile => 2 }
+    let n = Native.pick(k, std.bytes.of_str(d.owner), std.bytes.of_str(d.title), std.bytes.of_str(d.ext), std.bytes.of_str(d.name), mut into)
+    path_of(into, n)
+}
+
+/// A window's place on the desktop, in pixels. Size and corner are those it returns to when it is
+/// not maximised.
+@derive(Copy, Eq)
+pub struct Place { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub maximised: bool }
+
+/// Where this program's window with that title is now. `.None` when there is no such window.
+/// Call it from the thread that runs the windows.
+pub fn place(title: str) -> Option<Place> needs { Native } {
+    let v: Vec<i32> = Vec.filled(5, 0)
+    if Native.window_place(std.bytes.of_str(title), mut v) != 1 { return .None }
+    .Some(Place { x: v[0], y: v[1], w: v[2], h: v[3], maximised: v[4] != 0 })
+}
+
+/// Moves a window to a saved place. `false` when that place is on no connected screen.
+pub fn restore(title: str, p: Place) -> bool needs { Native } {
+    Native.window_restore(std.bytes.of_str(title), p.x, p.y, p.w, p.h, if p.maximised { 1 } else { 0 }) == 1
+}
+
+/// Brings a window in front of all others. `false` when it is not there or Windows does not allow it.
+pub fn bring_forward(title: str) -> bool needs { Native } { Native.window_front(std.bytes.of_str(title)) == 1 }
+
+/// The text somebody copied, empty when it is no text. `.None` when Windows does not give it, or it is longer than
+/// any inventory.
+pub fn clipboard_text() -> Option<str> needs { Native } {
+    let into: Vec<u8> = Vec.filled(2_000_000, 0u8)
+    let n = Native.clipboard_text(mut into)
+    if n < 0 || n.to_u64() >= into.len() { return .None }
+    .Some(std.text.from_utf8_lossy(into[0..n.to_u64()]))
+}
+
+/// Opens a web page in the user's browser, or a folder in Explorer. `false` for anything else, and when Windows
+/// cannot do it.
+pub fn show_outside(what: str) -> bool needs { Native } { Native.open(std.bytes.of_str(what)) == 1 }
+
+/// Whether the app starts with Windows.
+@derive(Copy, Eq)
+pub enum Autostart {
+    Off
+    On
+    /// It is on, but for an exe somewhere else.
+    Elsewhere
+}
+
+/// Asks Windows whether the app starts with it. Switched off in Task Manager is off.
+pub fn autostart() -> Autostart needs { Native } {
+    match Native.autostart() { 1 => .On, 2 => .Elsewhere, _ => .Off }
+}
+
+/// Makes the app start with Windows for this user, or stops that. `false` when Windows refuses.
+pub fn set_autostart(on: bool) -> bool needs { Native } { Native.set_autostart(if on { 1 } else { 0 }) == 1 }
+
+/// Plays a sound at 0 to 100 percent and returns at once. `false` when Windows cannot play it.
+pub fn play(a: Asset, volume: u64) -> bool needs { Native } {
+    Native.play_wav(a.index(), std.num.min(volume, 100).to_i64().to_i32()) == 1
+}
+
+/// More than any page the app asks for has.
+const PAGE_BYTES: u64 = 8_000_000
+
+/// The web through Windows' own HTTPS, which trusts what Windows trusts and uses its proxy settings.
+pub layer WindowsWeb: core.Web needs { Native } {
+    fn get(url: str, agent: str, headers: [str]) -> core.Answer fails { core.NoAnswer } {
+        let into: Vec<u8> = Vec.filled(PAGE_BYTES, 0u8)
+        let warning: Vec<u8> = Vec.filled(512, 0u8)
+        let status: i32 = 0
+        let lines = std.text.join([h.clone() for h in headers], "\r\n")
+        let n = Native.http_get(std.bytes.of_str(url), std.bytes.of_str(agent), std.bytes.of_str(lines), mut into, mut warning, mut status)
+        if n < 0 { fail core.NoAnswer { why: web_error(0 - n) } }
+        let end: u64 = 0
+        while warning[end] != 0 { end += 1 }
+        core.Answer { status: status.to_i64().to_u64(), body: into[0..n.to_u64()].to_vec(), warning: std.text.from_utf8_lossy(warning[0..end]) }
+    }
+    fn length(url: str, agent: str) -> u64 fails { core.NoAnswer } {
+        let status: i32 = 0
+        let n = Native.http_length(std.bytes.of_str(url), std.bytes.of_str(agent), mut status)
+        usable(n, status)?
+    }
+    fn save(url: str, agent: str, path: str) -> u64 fails { core.NoAnswer } {
+        let status: i32 = 0
+        let n = Native.http_save(std.bytes.of_str(url), std.bytes.of_str(agent), std.bytes.of_str(path), mut status)
+        usable(n, status)?
+    }
+}
+
+fn usable(n: i64, status: i32) -> u64 fails { core.NoAnswer } {
+    if n < 0 { fail core.NoAnswer { why: web_error(0 - n) } }
+    if status != 200 { fail core.NoAnswer { why: "the server answered $status" } }
+    n.to_u64()
+}
+
+/// The failures people run into, in words.
+fn web_error(code: i64) -> str {
+    match code {
+        12002 => "the server took too long to answer"
+        12007 => "the server's name was not found; is there an internet connection?"
+        12029 => "no connection to the server"
+        12030 => "the connection was lost"
+        12175 => "the secure connection failed"
+        1223 => "the app is closing"
+        12017 => "the app is closing"
+        _ => "Windows error $code"
+    }
+}
+
+/// Ends the request under way, and every later one, because the app is closing.
+pub fn stop_web() needs { Native } { Native.http_stop() }

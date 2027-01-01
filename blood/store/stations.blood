@@ -1,0 +1,69 @@
+/// The stations whose prices can be used.
+namespace store
+
+/// Jita 4-4, the station used when no other is chosen.
+pub const JITA: i64 = 60_003_760
+
+/// A trading station or structure.
+@derive(sql.Row, Eq)
+pub struct Station {
+    pub id: i64
+    /// The solar system, such as `Jita`.
+    pub system: str
+    pub name: str
+    pub region_id: Option<i64> = .None
+    pub region_name: Option<str> = .None
+}
+
+const STATION_COLUMNS: str = "SELECT station_id AS id, system_name AS system, station_name AS name, region_id, region_name FROM market_stations"
+
+/// Every station, by system.
+pub fn stations() -> Vec<Station> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<Station>("$STATION_COLUMNS ORDER BY system_name, station_id", [])?
+}
+
+/// One station, or nothing when it is not in the list.
+pub fn station_of(id: i64) -> Option<Station> needs { sql.Db } fails { sql.Error } {
+    sql.query_opt<Station>("$STATION_COLUMNS WHERE station_id = ?1", [.Int(id)])?
+}
+
+/// Adds a station. Fails with `UniqueViolation` when its id is taken.
+pub fn add_station(s: Station) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO market_stations (station_id, system_name, station_name, region_id, region_name) VALUES (${s.id}, ${s.system}, ${s.name}, ${s.region_id}, ${s.region_name})".exec()?
+}
+
+/// Changes everything but the id. Nothing happens when there is no such station.
+pub fn update_station(s: Station) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE market_stations SET system_name = ${s.system}, station_name = ${s.name}, region_id = ${s.region_id}, region_name = ${s.region_name} WHERE station_id = ${s.id}".exec()?
+}
+
+/// Takes a station out of the list. Fails with `ForeignKeyViolation` when stored prices came from it.
+pub fn remove_station(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM market_stations WHERE station_id = $id".exec()?
+}
+
+/// True for the four empire trade hubs, which come back at every start.
+pub fn is_hub(id: i64) -> bool { id == JITA || id == AMARR || id == DODIXIE || id == RENS }
+
+const AMARR: i64 = 60_008_494
+const DODIXIE: i64 = 60_011_866
+const RENS: i64 = 60_004_588
+
+/// Says that the one-time station was added once, so removing it lasts.
+const ONCE_KEY: str = "non_sticky_station_defaults_seeded"
+
+/// Adds the four empire trade hubs whenever one is missing, and the player structure in C-J6MT only once.
+pub fn seed_stations() needs { sql.Db } fails { sql.Error } {
+    seed(JITA, "Jita", "IV - Moon 4 - Caldari Navy Assembly Plant", 10_000_002, "The Forge")?
+    seed(AMARR, "Amarr", "VIII (Oris) - Emperor Family Academy", 10_000_043, "Domain")?
+    seed(DODIXIE, "Dodixie", "IX - Moon 20 - Federation Navy Assembly Plant", 10_000_032, "Sinq Laison")?
+    seed(RENS, "Rens", "VI - Moon 8 - Brutor Tribe Treasury", 10_000_030, "Heimatar")?
+    if read_setting(ONCE_KEY)? is .None {
+        seed(1_049_588_174_021, "C-J6MT", "1st Taj Mahgoon", 10_000_009, "Insmother")?
+        write_setting(ONCE_KEY, "1")?
+    }
+}
+
+fn seed(id: i64, system: str, name: str, region_id: i64, region_name: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO market_stations (station_id, system_name, station_name, region_id, region_name) VALUES ($id, $system, $name, $region_id, $region_name)".exec()?
+}

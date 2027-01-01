@@ -1,0 +1,192 @@
+/// Turning the archive of everef.net into our game data.
+namespace sde
+
+/// Fewer items than this cannot be the whole game.
+const TYPES_AT_LEAST: u64 = 10_000
+
+/// One item, as far as we need it.
+struct Item {
+    id: i64 = 0
+    group: i64 = 0
+    name: str = ""
+    volume: f64 = 0.0
+    portion: i64 = 0
+    ore: bool = false
+    icon: Option<i64> = .None
+    published: bool = false
+    recipe: Vec<core.Material> = []
+    /// How many of the four fields that every item must have were there.
+    needed: u64 = 0
+}
+
+/// An item as it is stored.
+@derive(sql.Row, Eq)
+struct TypeRow { type_id: i64, group_id: i64, name: str, volume: f64, portion_size: i64, is_ore: i64, icon_id: Option<i64> }
+
+@derive(sql.Row, Copy)
+struct RecipeRow { type_id: i64, material_type_id: i64, quantity: i64 }
+
+/// What an import brought.
+@derive(Copy, Eq)
+pub struct Imported { pub categories: u64, pub groups: u64, pub types: u64, pub materials: u64 }
+
+/// Replaces the game data by what the archive at `path` holds: all of it, or none of it. Items that were
+/// known before and are missing now stay, so old sessions keep their names.
+pub fn import_archive(path: str, at_least: u64 = TYPES_AT_LEAST) -> Imported needs { sql.Db, std.sys.Fs, std.Log } fails { sql.Error, std.sys.IoError, BadArchive } {
+    let small = read_files(path, ["meta.json", "categories.json", "groups.json"])?
+    ensure_schema()?
+    sql.tx_with(.Immediate) { tx =>
+        provide { sql.InTx(tx.id()) } {
+            save_meta(small.lookup("meta.json") ?? [])?
+            let categories = save_categories(small.lookup("categories.json") ?? [])?
+            let groups = save_groups(small.lookup("groups.json") ?? [], categories)?
+            let done = save_types(path, groups)?
+            if done.0 < at_least { fail BadArchive { why: "it holds only ${done.0} items" } }
+            Imported { categories: categories.len(), groups: groups.len(), types: done.0, materials: done.1 }
+        }
+    }?
+}
+
+/// When the data in the archive was built, in its own words.
+pub fn archive_build_time(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let small = read_files(path, ["meta.json"])?
+    build_text(small.lookup("meta.json") ?? []) catch { std.json.Bad { .. } => fail BadArchive { why: "meta.json does not say when it was built" } }
+}
+
+fn build_text(json: [u8]) -> str fails { std.json.Bad } { std.json.Cursor.new(json).field("build_time")?.as_str()? }
+
+fn damaged(file: str, b: std.json.Bad) -> BadArchive { BadArchive { why: "$file is damaged: ${b.format()}" } }
+
+fn save_meta(json: Vec<u8>) needs { sql.Db } fails { sql.Error, BadArchive } {
+    let built = build_text(json) catch { e => fail damaged("meta.json", e) }
+    let sums: Vec<Option<str>> = [sum_of(json, n) catch { e => fail damaged("meta.json", e) } for n in ["esi", "sde", "hoboleaks"]]
+    let _ = sql"INSERT INTO meta (id, build_time, esi_sha256, sde_sha256, hoboleaks_sha256) VALUES (1, $built, ${sums[0]}, ${sums[1]}, ${sums[2]}) ON CONFLICT(id) DO UPDATE SET build_time = excluded.build_time, esi_sha256 = excluded.esi_sha256, sde_sha256 = excluded.sde_sha256, hoboleaks_sha256 = excluded.hoboleaks_sha256".exec()?
+}
+
+fn sum_of(json: [u8], part: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(p) = std.json.Cursor.new(json).opt_field(part)? else { return .None }
+    if !(p.kind()? is .Object) { return .None }
+    p.opt_str("sha256")?
+}
+
+/// The English name, which is the one in the logs. Empty when there is none.
+fn english(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return "" }
+    c.opt_str("en")? ?? ""
+}
+
+/// A category or a group: its id, the category it is in, its name and whether it is in the game.
+struct Label { id: i64, parent: i64, name: str, published: bool }
+
+fn read_labels(file: str, json: [u8], id: str, parent: str) -> Vec<Label> fails { BadArchive } {
+    let out: Vec<Label> = []
+    let m = Members.new()
+    m.push(json)
+    while m.next() is .Some(range) {
+        let label = read_label(std.json.Cursor.new(m.text.view_of()[range.0..range.1]), id, parent) catch { e => fail damaged(file, e) }
+        out.push(move label)
+    }
+    if !m.complete() { fail BadArchive { why: "$file ends too early" } }
+    move out
+}
+
+fn read_label(c: std.json.Cursor, id: str, parent: str) -> Label fails { std.json.Bad } {
+    let name = if c.opt_field("name")? is .Some(n) { english(n)? } else { "" }
+    Label { id: c.field(id)?.as_i64()?, parent: if parent.is_empty() { 0 } else { c.field(parent)?.as_i64()? }, name: move name, published: c.bool_or("published", false)? }
+}
+
+fn save_categories(json: Vec<u8>) -> Set<i64> needs { sql.Db } fails { sql.Error, BadArchive } {
+    let out: Set<i64> = Set.new()
+    for l in read_labels("categories.json", json, "category_id", "")? {
+        if !l.published { continue }
+        let _ = sql"INSERT INTO categories (category_id, name) VALUES (${l.id}, ${l.name}) ON CONFLICT(category_id) DO UPDATE SET name = excluded.name".exec()?
+        let _ = out.insert(l.id)
+    }
+    move out
+}
+
+/// Groups of an unpublished category are left out, and so are their items.
+fn save_groups(json: Vec<u8>, categories: Set<i64>) -> Set<i64> needs { sql.Db } fails { sql.Error, BadArchive } {
+    let out: Set<i64> = Set.new()
+    for l in read_labels("groups.json", json, "group_id", "category_id")? {
+        if !l.published || !categories.contains(l.parent) { continue }
+        let _ = sql"INSERT INTO groups (group_id, category_id, name) VALUES (${l.id}, ${l.parent}, ${l.name}) ON CONFLICT(group_id) DO UPDATE SET category_id = excluded.category_id, name = excluded.name".exec()?
+        let _ = out.insert(l.id)
+    }
+    move out
+}
+
+/// Saves items while they are unpacked. Recipes wait until every item is there. Gives both counts.
+fn save_types(path: str, groups: Set<i64>) -> (u64, u64) needs { sql.Db, std.sys.Fs, std.Log } fails { sql.Error, std.sys.IoError, BadArchive } {
+    let a = Archive.open(path)?
+    defer Archive.close(move a)
+    loop {
+        let .Some(name) = a.next_file()? else { fail BadArchive { why: "it has no types.json" } }
+        if name == "types.json" { break }
+    }
+    let saved: Set<i64> = Set.new()
+    let recipes: Vec<(i64, core.Material)> = []
+    // A new release changes a few rows out of 70,000. Writing only those takes a second instead of twenty.
+    let known: Map<i64, TypeRow> = Map.new()
+    for r in move (sql"SELECT type_id, group_id, name, volume, portion_size, is_ore, icon_id FROM types".query_as<TypeRow>()?) { let _ = known.insert(r.type_id, move r) }
+    let m = Members.new()
+    while a.more()? {
+        m.push(a.data())
+        while m.next() is .Some(range) {
+            let t = read_item(std.json.Cursor.new(m.text.view_of()[range.0..range.1])) catch { e => fail damaged("types.json", e) }
+            if t.needed < 4 || !t.published || !groups.contains(t.group) { continue }
+            let row = TypeRow { type_id: t.id, group_id: t.group, name: t.name.clone(), volume: t.volume, portion_size: t.portion, is_ore: if t.ore { 1 } else { 0 }, icon_id: t.icon }
+            if known.get_view(t.id) is .Some(old) && old == row { () } else { save_type(row)? }
+            let _ = saved.insert(t.id)
+            for r in t.recipe { recipes.push((t.id, r)) }
+        }
+    }
+    if !m.complete() { fail BadArchive { why: "types.json ends too early" } }
+    let amounts: Map<(i64, i64), i64> = Map.new()
+    for r in sql"SELECT type_id, material_type_id, quantity FROM type_materials".query_as<RecipeRow>()? { let _ = amounts.insert((r.type_id, r.material_type_id), r.quantity) }
+    let count: u64 = 0
+    for (id, r) in recipes {
+        if !saved.contains(r.type_id) { continue }
+        count += 1
+        if amounts.lookup((id, r.type_id)) == .Some(r.units) { continue }
+        let _ = sql"INSERT INTO type_materials (type_id, material_type_id, quantity) VALUES ($id, ${r.type_id}, ${r.units}) ON CONFLICT(type_id, material_type_id) DO UPDATE SET quantity = excluded.quantity".exec()?
+    }
+    if count < recipes.len() { std.Log.warn("${recipes.len() - count} refined materials are not in the game data and were left out.") }
+    (saved.len(), count)
+}
+
+fn save_type(t: TypeRow) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO types (type_id, group_id, name, volume, portion_size, is_ore, icon_id) VALUES (${t.type_id}, ${t.group_id}, ${t.name}, ${t.volume}, ${t.portion_size}, ${t.is_ore}, ${t.icon_id}) ON CONFLICT(type_id) DO UPDATE SET group_id = excluded.group_id, name = excluded.name, volume = excluded.volume, portion_size = excluded.portion_size, is_ore = excluded.is_ore, icon_id = excluded.icon_id".exec()?
+}
+
+fn is_number(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Number }
+
+fn read_item(whole: std.json.Cursor) -> Item fails { std.json.Bad } {
+    let c = whole
+    let out = Item {}
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("type_id") { out.id = f.value.as_i64()?; out.needed += 1 }
+        else if f.key_eq("group_id") { out.group = f.value.as_i64()?; out.needed += 1 }
+        else if f.key_eq("volume") { out.needed += 1; if is_number(f.value)? { out.volume = f.value.as_f64()? } }
+        else if f.key_eq("portion_size") { out.needed += 1; if is_number(f.value)? { out.portion = f.value.as_i64()? } }
+        else if f.key_eq("name") { out.name = english(f.value)? }
+        else if f.key_eq("published") { out.published = f.value.as_bool()? }
+        else if f.key_eq("is_ore") { out.ore = f.value.as_bool()? }
+        else if f.key_eq("icon_id") { if is_number(f.value)? { out.icon = .Some(f.value.as_i64()?) } }
+        else if f.key_eq("type_materials") { out.recipe = read_recipe(f.value)? }
+    }
+    move out
+}
+
+fn read_recipe(whole: std.json.Cursor) -> Vec<core.Material> fails { std.json.Bad } {
+    let c = whole
+    let out: Vec<core.Material> = []
+    if !(c.kind()? is .Object) { return out }
+    while c.next_field()? is .Some(f) {
+        if !(f.value.kind()? is .Object) { continue }
+        let .Some(id) = f.value.opt_i64("material_type_id")? else { continue }
+        let .Some(units) = f.value.opt_i64("quantity")? else { continue }
+        out.push(core.Material { type_id: id, units })
+    }
+    move out
+}

@@ -1,0 +1,28 @@
+/// Asking a web server for something. The app does it through Windows; tests have the answers ready.
+namespace core
+
+/// What a web server answered.
+pub struct Answer {
+    pub status: u64
+    pub body: Vec<u8>
+    /// The server's own `Warning` header, or empty.
+    pub warning: str = ""
+}
+
+/// There was no usable answer: no network, no such server, or it took too long.
+@derive(Eq)
+pub struct NoAnswer { pub why: str }
+
+/// The web, as far as this app needs it. Every call waits for its answer, so never call it from the
+/// task that draws or the one that owns the store.
+pub shareable service Web {
+    /// Fetches a page. `headers` holds extra lines of the form `Name: value`.
+    fn get(url: str, agent: str, headers: [str]) -> Answer fails { NoAnswer };
+    /// How many bytes a file has, without fetching it.
+    fn length(url: str, agent: str) -> u64 fails { NoAnswer };
+    /// Fetches a file to `path` and says how many bytes it has.
+    fn save(url: str, agent: str, path: str) -> u64 fails { NoAnswer };
+}
+
+/// Who the app says it is.
+pub const AGENT: str = "EVEDashboard (+https://github.com/wolfthefallen/EVEDashboard)"

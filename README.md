@@ -9,45 +9,46 @@ automation, no account login, no interaction with the game client.
 
 ## What it does
 
-- **Live mining tracker** - mining ticks appear on screen about a second after EVE writes them.
-- **Per-pilot stats** - volume mined (total m3 and m3/sec), ISK value, ISK/hour, crit stats, and
-  refined output for every character in your fleet.
-- **ISK valuations** - converts your ore to refined materials and prices it against Jita (or a
-  station you choose) using public market data.
-- **Sessions** - group your mining into named sessions you can start, pause, continue, and stop.
-  Idle sessions auto-pause, and the first new mining tick auto-resumes them.
-- **Fleets & roles** - save fleets of pilots with roles (Miner / Booster / Cyno / Combat) and
-  start sessions from them.
-- **Reports & export** - review saved sessions, compare them, see lifetime totals, and export
-  them to JSON or Excel.
-- **Haul Value** - paste an EVE inventory (or pick saved sessions) and see what it is worth at
-  each of your market stations.
-- **Build from history** - forgot to press Start? Build a session from a past date/time window
-  straight from your gamelogs, or combine saved sessions into one. The originals are archived,
-  never deleted, and nothing is ever counted twice.
-- **A session for every day you mined** - point it at a date range (or at every log you have) and
-  it works out which days you were out, who was out with you, and where the breaks were, then
-  builds one session per day named for that day. No fleet to pick: the roster comes from the logs.
-- **A normal window** - size and dock it however you like (works great with FancyZones on an
-  ultrawide). It is not an overlay and is never forced on top.
+- **Nothing to set up, nothing to start** - the first ore any of your pilots mines starts the session, a
+  break pauses it, and the next ore resumes it. Each EVE day gets its own session.
+- **Nothing to forget** - it can keep recording as a small icon beside the clock, and start with Windows if
+  you want. What you mined while it was closed is read from the gamelogs the next time it starts.
+- **Live** - ISK per hour, what you have earned, and for every pilot the rate, ore, crits and more, about a
+  second after EVE writes it. You choose the columns and how wide they are. A sound says when mining stops.
+- **ISK values** - your ore is worth what it refines into, at Jita or a station you choose, from public
+  market data.
+- **Sessions** - search, compare and add up everything you ever mined, see where the pauses were, and export
+  a session to a file someone else can import.
+- **Build from game logs** - pick days on a calendar and get a session for each, from as far back as your
+  logs go. Or combine sessions you have. The originals are archived, never deleted.
+- **Sell** - paste an inventory from EVE, or pick sessions, and see which station pays the most.
+- **Crystals** - which mining crystal each ore of a deposit needs.
+- **Normal windows** - size and dock them however you like (works great with FancyZones on an ultrawide).
+  Sessions, Sell and Crystals can each have a window of their own. It is not an overlay and is never forced
+  on top.
 
 ## Download
 
 Get the latest Windows build from the
 **[Releases page](https://github.com/wolfthefallen/EVEDashboard/releases/latest)**.
 
-It is a self-contained `.exe` - no installer and no separate .NET runtime to set up. Download
-it, run it, done.
+It is a single `.exe` of about 15 MB - no installer, and nothing else to install. Download it, run it, done.
 
 Every release is built by GitHub Actions from the tagged commit on `master`; what changed in each
 version is in [`CHANGELOG.md`](CHANGELOG.md).
 
-**Staying current:** on launch EVE Dashboard checks GitHub for a newer release and, if one is
-out, asks whether to open the download page. It never downloads or installs anything itself -
-you stay in control of updating.
+**To update:** right-click the icon beside the clock (it may be behind the **^** arrow), choose **Quit**,
+replace the `.exe`, and start it. Windows does not let you replace it while it runs. The app looks for a newer
+version by itself and says so. It never downloads or installs anything.
 
-**Requirements:** Windows 10 or 11, and EVE Online launched at least once on this PC (so your
-gamelog folder exists).
+**Coming from version 0.1?** Your sessions are all still there. The first start makes a backup beside your
+data (`session.sqlite.pre-blood-*.bak`) before anything is changed.
+
+**To remove it:** switch off **Start with Windows** in Settings if you had it on, quit from the icon, and
+delete the `.exe`. Your data stays in `%APPDATA%\EveDashboard\` until you delete that too.
+
+**Requirements:** 64-bit Windows 10 or 11, a processor from about 2013 or later (it needs AVX2), and EVE
+Online launched at least once on this PC (so your gamelog folder exists).
 
 ## Your data stays on your PC
 
@@ -57,10 +58,10 @@ EVE Dashboard is built to be private:
   under `%APPDATA%\EveDashboard\` on your machine.
 - It **never uploads your data**, never logs into your EVE account, and never sends anything
   about you anywhere.
-- The only network traffic is **read-only public data**: current market prices (from the
-  GoonMetrics API by default, or CCP's public ESI if you select it in Settings - neither needs
-  a login), EVE's Static Data Export (from everef.net), and a check against the public GitHub
-  Releases API on launch to see if a newer version is out. None of it is personal.
+- The only network traffic is **read-only public data**: market prices (from the GoonMetrics API by
+  default, or CCP's public ESI if you select it in Settings, and always for Sell - neither needs a login),
+  EVE's Static Data Export (from everef.net), and a look at the public GitHub Releases API for a newer
+  version. None of it is personal.
 
 ## Is this allowed? (EVE Online ToS)
 
@@ -71,13 +72,12 @@ memory, never modifies the client, and never sends input (clicks or keys) to EVE
 
 ## For developers
 
-The architecture, build steps, data schema, and internals live in
-**[docs/technical.md](docs/technical.md)**.
+It is written in [Blood](https://github.com/anomalyco/blood). The architecture, build steps, data schema,
+and internals live in **[docs/technical.md](docs/technical.md)**.
 
 ```powershell
-dotnet build                                     # build
-dotnet test                                      # run the test suite
-dotnet run --project src/EveDashboard.App.Wpf    # launch from source
+blood\build.ps1               # check, lint, test and build into blood\.build\EVEDashboard.exe
+blood\build.ps1 -BuildOnly    # only build
 ```
 
 ## License

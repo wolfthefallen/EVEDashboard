@@ -1,0 +1,104 @@
+/// The rules of a session: when one begins, pauses, goes on and ends. Nothing here knows a clock, a file
+/// or the store. The same lines give the same sessions, whether they are read as they are written or all
+/// at once the next morning.
+namespace core
+
+/// The session under way.
+pub struct UnderWay {
+    /// Its first ore. The UTC day of this moment is the session's day for as long as it lasts.
+    pub started: i64
+    /// The newest ore of anyone.
+    pub last: i64
+    /// When the pause began, while there is one.
+    pub paused: Option<i64> = .None
+    /// Everyone who has mined in it.
+    pub pilots: Set<i64>
+}
+
+/// Something to write down.
+pub enum Act {
+    /// A session begins, running.
+    Begin(i64)
+    /// This pilot mined their first ore in the session.
+    Join(i64)
+    /// A line that belongs to the session.
+    Keep(MiningEvent)
+    /// The run ends here and a pause begins.
+    Pause(i64)
+    /// The pause ends here and a run begins.
+    Resume(i64)
+    /// There was no pause after all: it is taken back.
+    Unpause
+    /// The session ends where its last run ended, and the pause after it is taken back.
+    End
+    /// The session ends at this moment, in the middle of a run.
+    Cut(i64)
+}
+
+/// Follows the mining of all pilots together.
+pub struct Machine {
+    /// How long nobody may mine before the session pauses, in milliseconds.
+    pub idle: i64
+    pub now: Option<UnderWay> = .None
+}
+
+/// A session whose day is over may still get a line this long after midnight, from a PC whose clock is a
+/// little ahead of EVE's or a client that is slow to write.
+const LATE_MS: i64 = 120_000
+
+/// Takes in one line and adds what follows from it to `out`.
+///
+/// Only ore counts as mining; residue never begins, resumes or prolongs anything. A line from before the
+/// session's newest ore is kept and moves no times. Ore the game data does not know is passed over: it could
+/// not be written down, and a session must follow from what is.
+pub fn Machine.take(mut m: Machine, e: MiningEvent, mut out: Vec<Act>) {
+    if is_ore(e.kind) && e.type_id is .None { return }
+    m.pause_after_silence(e.at, mut out)
+    if !is_ore(e.kind) {
+        if m.now is .Some(u) && u.pilots.contains(e.pilot) && e.at >= u.started && e.at <= (u.paused ?? e.at) { out.push(.Keep(e.clone())) }
+        return
+    }
+    if m.now is .Some(u) && u.paused is .Some(since) && e.at > since && day_number(e.at) != day_number(u.started) {
+        out.push(.End)
+        m.now = .None
+    }
+    let u = std.mem.replace(mut m.now, .None) ?? begin(e.at, mut out)
+    if u.paused is .Some(since) && e.at > u.last {
+        // The pause was noticed on this PC's clock. Ore from before it began says there was none.
+        if e.at > since { out.push(.Resume(e.at)) } else { out.push(.Unpause) }
+        u.paused = .None
+    }
+    if u.pilots.insert(e.pilot) { out.push(.Join(e.pilot)) }
+    out.push(.Keep(e.clone()))
+    if e.at > u.last { u.last = e.at }
+    m.now = .Some(move u)
+}
+
+fn begin(at: i64, mut out: Vec<Act>) -> UnderWay {
+    out.push(.Begin(at))
+    UnderWay { started: at, last: at, pilots: Set.new() }
+}
+
+/// Takes in that it is `now`, in EVE's time, and that every line written before has been read.
+pub fn Machine.clock(mut m: Machine, now: i64, mut out: Vec<Act>) {
+    m.pause_after_silence(now, mut out)
+    if m.now is .Some(u) && u.paused is .Some(_) && now >= (day_number(u.started) + 1) * DAY_MS + LATE_MS {
+        out.push(.End)
+        m.now = .None
+    }
+}
+
+/// Ends the session because the user wants a new one. The next ore begins it.
+pub fn Machine.start_fresh(mut m: Machine, now: i64, mut out: Vec<Act>) {
+    let .Some(u) = m.now else { return }
+    out.push(if u.paused is .Some(_) { .End } else { .Cut(std.num.max(now, u.last)) })
+    m.now = .None
+}
+
+fn Machine.pause_after_silence(mut m: Machine, at: i64, mut out: Vec<Act>) {
+    if m.now is .Some(u) && u.paused is .None && at - u.last > m.idle {
+        let from = u.last + m.idle
+        out.push(.Pause(from))
+        m.now = .Some(UnderWay { started: u.started, last: u.last, paused: .Some(from), pilots: u.pilots.clone() })
+    }
+}

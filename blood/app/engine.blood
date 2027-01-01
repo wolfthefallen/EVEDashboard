@@ -1,0 +1,280 @@
+/// What runs whether or not a window is open: it records mining, keeps the prices each session is valued at,
+/// and tells when mining stops and starts again. It lives on the store's task and needs the open store.
+namespace evedashboard
+
+/// What prices are wanted for.
+@derive(Eq)
+enum For {
+    /// The session under way. `all` when every price was asked for, not only missing ones.
+    Session { id: str, all: bool }
+    /// Sessions that were over before the app saw them.
+    Past
+    /// Nothing but to see whether the source knows the station.
+    Check
+    /// The program ends.
+    Nobody
+}
+
+/// Prices somebody wants. They are asked for on another task, because the answer can take a while.
+struct Ask { whom: For, source: core.PriceSource, place: market.Place, types: Vec<i64> }
+
+/// The answer to an `Ask`, with whatever could be had.
+struct Priced { whom: For, source: core.PriceSource, station: i64, prices: Vec<core.Price> }
+
+/// What the last question for prices came to.
+@derive(Copy, Eq)
+enum PriceState { Fine, Asking, Missing }
+
+@derive(Copy, Eq)
+enum Doing { Waiting, CatchingUp, Watching, Mining, Paused }
+
+/// What the engine is doing, for the screens and for the icon.
+@derive(Eq)
+struct Watch {
+    folder: str = ""
+    /// Why nothing can be read there, or empty.
+    trouble: str = ""
+    pilots: u64 = 0
+    doing: Doing = .Waiting
+    /// The session under way, or empty.
+    session: str = ""
+    /// Everyone with a gamelog, the last one seen first.
+    seen: Vec<mining.Seen> = []
+    prices: PriceState = .Fine
+    /// How far this PC's clock is ahead of EVE's, in milliseconds.
+    ahead: i64 = 0
+    /// How far catching up is, from 0 to 1, and whether there is enough of it to show that.
+    progress: f64 = 0.0
+    long: bool = false
+    isk_hour: f64 = 0.0
+}
+
+fn Watch.line(w: Watch) -> str {
+    match w.doing {
+        .Waiting => "No gamelogs yet"
+        .CatchingUp => "Catching up"
+        .Mining => if w.isk_hour > 0.0 { "Mining, ${core.glance(w.isk_hour)} ISK/h" } else { "Mining" }
+        .Paused => "Paused"
+        .Watching => "Watching ${core.some_of(w.pilots, "pilot")}"
+    }
+}
+
+/// The setting with the ids of sessions that are over and still wait for prices, so that a start without a
+/// network does not leave them without any for good.
+const WANTED: str = "prices_wanted"
+const PAST_RETRY_MS: i64 = 900_000
+const GAPS_EVERY_MS: i64 = 30_000
+/// How long to wait before trying again to begin, when something is missing.
+const RETRY_EVERY_MS: i64 = 5_000
+const SEEN_EVERY_MS: i64 = 5_000
+
+struct Engine {
+    dir: str
+    /// The gamelog folder of a test, or empty to go by the config file.
+    logs: str
+    settings: store.Settings
+    game: core.GameData = core.GameData.new()
+    rec: Vec<recorder.Recorder> = []
+    /// The session that was under way when the app started.
+    was: Option<str> = .None
+    began: Vec<str> = []
+    asked: market.Asked = market.Asked.new()
+    /// Sessions that are over and wait for today's prices, and when to ask again.
+    past: Vec<market.PastPrices> = []
+    past_at: i64 = 0
+    gaps_at: i64 = 0
+    retry_at: i64 = 0
+    seen_at: i64 = 0
+    /// Why the store does not take what is mined.
+    trouble: str = ""
+    watch: Watch = Watch {}
+}
+
+/// What one look brought.
+@derive(Copy)
+struct Look {
+    /// There is more to do at once.
+    more: bool = false
+    /// There are sessions the list does not have.
+    changed: bool = false
+    /// The session under way has other figures than before.
+    fresh: bool = false
+}
+
+fn Engine.new(dir: str, logs: str) -> Engine needs { sql.Db, std.Log } fails { sql.Error } {
+    Engine { dir: dir.clone(), logs: logs.clone(), settings: store.load_settings()? }
+}
+
+fn config_path(dir: str) -> str { std.path.join(dir, "config.yaml") }
+
+fn game_path(dir: str) -> str { std.path.join(std.path.join(dir, "sde"), "eve.sqlite") }
+
+/// Reads the ores. The file is opened only for as long as that takes, so newer data can replace it.
+fn read_game(dir: str) -> core.GameData needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    provide { sql.sqlite.Open(game_path(dir), trusted: true, busy_ms: store.WAIT_MS) } { sde.read_ores()? }
+}
+
+/// Says why nothing can be read, once per reason, and tries again a little later.
+fn Engine.hold(mut e: Engine, now: i64, folder: str, why: str) needs { std.Log } {
+    e.retry_at = now + RETRY_EVERY_MS
+    e.watch.folder = folder.clone()
+    if e.watch.trouble == why { return }
+    e.watch.trouble = why.clone()
+    std.Log.warn(why)
+}
+
+/// Finds the gamelogs and the game data and begins. Both can be missing for a while.
+fn Engine.begin(mut e: Engine, now: i64, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } fails { sql.Error } {
+    let usual = std.path.join(winhost.documents() ?? "", "EVE\\logs\\Gamelogs")
+    let folder = e.logs.clone()
+    if folder.is_empty() {
+        let found = store.log_folder(config_path(e.dir), usual) catch {
+            store.Refused { reason } => { e.hold(now, usual, reason); return }
+            std.sys.IoError { kind, .. } => { e.hold(now, usual, "config.yaml could not be read: ${std.text.show(kind)}"); return }
+        }
+        folder = match move found { .Chosen(f) => f, .Usual(f) => f, .Missing(f) => f }
+    }
+    let there = std.sys.Fs.exists(folder) catch { std.sys.IoError { .. } => false }
+    if !there { e.hold(now, folder, "There is no folder at $folder."); return }
+    // The first start puts the game data in place at this very moment.
+    let ready = std.sys.Fs.exists(game_path(e.dir)) catch { std.sys.IoError { .. } => false }
+    if !ready { e.retry_at = now + LOOK_EVERY_MS.to_i64(); return }
+    let game = read_game(e.dir) catch {
+        // Newer data is being written.
+        sql.Error.Busy => { e.retry_at = now + 1_000; return }
+        x => {
+            e.retry_at = now + RETRY_EVERY_MS
+            e.say_trouble("The game data cannot be read: ${why(x)}", news)
+            return
+        }
+    }
+    let r = recorder.Recorder.start(folder, game.clone(), e.settings.idle_minutes, now)?
+    e.game = move game
+    e.was = r.session.clone()
+    e.watch.folder = move folder
+    e.watch.trouble = ""
+    e.say_trouble("", news)
+    e.rec = [move r]
+}
+
+/// Tells the windows what is wrong, or with no text that it is over.
+fn Engine.say_trouble(mut e: Engine, text: str, news: std.sync.Channel<News>) {
+    if e.trouble == text { return }
+    e.trouble = text.clone()
+    tell(news, if text.is_empty() { .BarGone(.Trouble) } else { .Bar(Bar { kind: .Trouble, text: text.clone() }) })
+}
+
+/// Uses game data that was just updated.
+fn Engine.renew(mut e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if e.rec.is_empty() { return }
+    match move (try read_game(e.dir)) {
+        .Ok(game) => { e.rec[0].set_game(game.clone()); e.game = move game }
+        .Err(x) => std.Log.error("The updated game data cannot be read: ${why(x)}")
+    }
+}
+
+/// Begins anew, for another folder or after the user put something right.
+fn Engine.restart(mut e: Engine) {
+    e.rec = []
+    e.began = []
+    e.past = []
+    e.retry_at = 0
+    e.seen_at = 0
+    e.watch = Watch { prices: e.watch.prices }
+}
+
+/// Records what is new. Call it a few times a second, and at once again while there is `more`.
+fn Engine.look(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> Look needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } fails { sql.Error } {
+    if e.rec.is_empty() {
+        if now >= e.retry_at { e.begin(now, news)? }
+        return Look { more: !e.rec.is_empty() }
+    }
+    let live = e.rec[0].caught_up
+    if !e.past.is_empty() && now >= e.past_at { e.ask_past(now, asks)? }
+    let r = e.rec[0].round(now)
+    if r.trouble.is_empty() { e.say_trouble("", news) } else { e.say_trouble("Mining is not being saved: ${r.trouble}. It is tried again until it works.", news) }
+    let new = !r.began.is_empty()
+    if !live {
+        for id in r.began { e.began.push(id.clone()) }
+        let done = e.rec[0].caught_up
+        if done { e.tell_added(news); e.tell_older(news)?; e.price_caught_up(now, asks)? }
+        return Look { more: r.left > 0, changed: done, fresh: done }
+    }
+    if new || r.resumed {
+        e.ask_all(now, asks)?
+        if e.settings.sound { e.play(.MiningDetected) }
+    } else if r.paused {
+        if e.settings.sound { e.play(.MinersStopped) }
+    } else if now >= e.gaps_at && !e.rec[0].is_paused() {
+        e.ask_gaps(now, asks)?
+    }
+    Look { more: r.left > 0, changed: new, fresh: r.kept > 0 || r.paused || r.resumed }
+}
+
+/// Tells about sessions mined while the app was closed. The one under way is no news.
+fn Engine.tell_added(e: Engine, news: std.sync.Channel<News>) {
+    let n: u64 = 0
+    for id in e.began { if !(e.rec[0].session is .Some(c) && c == id) { n += 1 } }
+    if n == 0 { return }
+    let what = core.some_of(n, "session")
+    tell(news, .Bar(Bar { kind: .Added, text: "Added $what you mined while the app was closed", short: "Added $what" }))
+}
+
+/// A new user has gamelogs but no sessions. Those from before today are only a click away.
+fn Engine.tell_older(e: Engine, news: std.sync.Channel<News>) needs { sql.Db } fails { sql.Error } {
+    if e.rec[0].pilots().is_empty() || sql"SELECT EXISTS (SELECT 1 FROM session)".scalar<i64>()? == 1 { return }
+    tell(news, .Bar(Bar { kind: .Older, text: "Your game logs may hold mining from before today. You can make sessions of it.", short: "Older mining may be in your game logs" }))
+}
+
+/// The look before the end: what was mined a moment ago is still written.
+fn Engine.finish(mut e: Engine, now: i64, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } {
+    if e.rec.is_empty() || !e.rec[0].caught_up { return }
+    // The next start finds in the gamelogs what could not be written now.
+    let done = try e.look(now, asks, news)
+    if done is .Err(x) { std.Log.warn("The last lines were not written: ${why(x)}") }
+}
+
+fn Engine.play(e: Engine, a: winhost.Asset) needs { winhost.Native, std.Log } {
+    if !winhost.play(a, e.settings.volume.to_u64()) { std.Log.warn("Windows could not play a sound.") }
+}
+
+/// Takes over a choice of the user, and what follows from it.
+fn Engine.change(mut e: Engine, move c: store.Change, now: i64, asks: std.sync.Channel<Ask>) needs { sql.Db, std.Log } fails { sql.Error } {
+    let prices = c is .Station(_) | .PriceSource(_)
+    let idle = c is .IdleMinutes(_)
+    store.change_setting(mut e.settings, move c)?
+    if idle && !e.rec.is_empty() { e.rec[0].set_idle(e.settings.idle_minutes) }
+    if !prices { return }
+    if !e.rec.is_empty() && e.rec[0].caught_up && e.rec[0].session is .Some(_) { e.ask_all(now, asks)?; return }
+    e.watch.prices = .Asking
+    let _ = asks.send(Ask { whom: .Check, source: e.settings.price_source, place: e.place()?, types: [TRITANIUM] })
+}
+
+/// Every source that knows a station has a price for it.
+const TRITANIUM: i64 = 34
+
+/// Whether everything there is to read has been read, or nothing can be. Before that nothing may be added to the
+/// store by hand: catching up could bring the same ore a second time.
+fn Engine.settled(e: Engine) -> bool { if e.rec.is_empty() { !e.watch.trouble.is_empty() } else { e.rec[0].caught_up } }
+
+/// Ends the session under way.
+fn Engine.start_fresh(mut e: Engine, now: i64, news: std.sync.Channel<News>) needs { sql.Db, std.Log } {
+    if e.rec.is_empty() { return }
+    let done = try e.rec[0].start_fresh(now)
+    if done is .Err(x) {
+        std.Log.warn("The session could not be ended: ${why(x)}")
+        tell(news, .Bar(Bar { kind: .Note, text: "The session could not be ended: ${why(x)}. Please try again." }))
+    }
+}
+
+/// Keeps the user's choice of folder and begins there. Lines from the old folder are written first.
+fn Engine.use_folder(mut e: Engine, folder: str, now: i64, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } {
+    let saved = try store.save_log_folder(config_path(e.dir), folder)
+    if saved is .Err(x) {
+        tell(news, .Bar(Bar { kind: .Note, text: "The folder was not saved: ${std.text.show(x.kind)}" }))
+        return
+    }
+    e.finish(now, asks, news)
+    if !e.logs.is_empty() { e.logs = folder.clone() }
+    e.restart()
+}

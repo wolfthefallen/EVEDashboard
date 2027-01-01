@@ -1,0 +1,139 @@
+/// Asking for prices. Nothing here fails: what could not be had is missing from the answer, and the log
+/// says why.
+namespace market
+
+const GOON_URL: str = "https://goonmetrics.apps.gnf.lt/api/price_data/"
+const ESI_URL: str = "https://esi.evetech.net/v1/markets"
+
+/// Where prices are wanted: a station, and the region it is in when that is known.
+@derive(Copy, Eq)
+pub struct Place { pub station: i64, pub region_id: Option<i64> = .None }
+
+/// Today's prices of these items at that place. Takes a while; never call it from the store's own task.
+pub fn ask_prices(source: core.PriceSource, at: Place, types: [i64]) -> Vec<core.Price> needs { core.Web, std.Log } {
+    if types.is_empty() { return [] }
+    if source is .Esi { ask_esi(at, types) } else { ask_goon(at.station, types) }
+}
+
+/// The page, when the server answered with one.
+fn page(url: str, agent: str, whose: str) -> Option<core.Answer> needs { core.Web, std.Log } {
+    match move (try core.Web.get(url, agent, [])) {
+        .Ok(a) => {
+            if a.status == 200 { return .Some(move a) }
+            // GoonMetrics follows only some stations, and answers 404 for the others.
+            std.Log.warn(if a.status == 404 { "$whose has no prices for this station (404)." } else { "$whose answered ${a.status}." })
+        }
+        .Err(e) => std.Log.warn("$whose gave no answer: ${e.why}.")
+    }
+    .None
+}
+
+fn ask_goon(station: i64, types: [i64]) -> Vec<core.Price> needs { core.Web, std.Log } {
+    let ids = std.text.join(["$t" for t in types], "%2C")
+    let .Some(a) = page("$GOON_URL?station_id=$station&type_id=$ids", "", "GoonMetrics") else { return [] }
+    read_goon(a.body, station) catch {
+        BadPrices { why } => {
+            std.Log.warn("The prices from GoonMetrics cannot be read: $why.")
+            []
+        }
+    }
+}
+
+struct BadPrices { why: str }
+
+/// The prices in GoonMetrics' XML: the highest buy order and the lowest sell order of each `type`.
+fn read_goon(body: [u8], station: i64) -> Vec<core.Price> needs { std.Log } fails { BadPrices } {
+    let s = xml.Scanner.new()
+    s.push(body)
+    s.finish()
+    let out: Vec<core.Price> = []
+    let path: Vec<str> = []
+    let now: Option<core.Price> = .None
+    let begun = false
+    loop {
+        let step = s.next() catch { _ => fail BadPrices { why: "it is not proper XML" } }
+        match step {
+            .NeedMore => fail BadPrices { why: "it ends too early" }
+            .Eof => break
+            .Token { token: t } => {
+                let buf = s.buffer()
+                match t.kind {
+                    .StartTag | .EmptyTag => {
+                        let name = std.text.from_utf8_lossy(t.local(buf))
+                        if path.is_empty() {
+                            begun = true
+                            check_root(name, attribute(t, buf, "method"), attribute(t, buf, "version"))?
+                        }
+                        if path.len() == 2 && name == "type" && path[1] == "price_data" {
+                            now = .None
+                            let id: Option<i64> = try std.num.parse_i64(attribute(t, buf, "id"))
+                            if id is .Some(n) {
+                                now = .Some(core.Price { type_id: n, station })
+                                if t.kind is .EmptyTag { out.push(core.Price { type_id: n, station }) }
+                            } else { std.Log.warn("GoonMetrics gave a price for an item without a number.") }
+                        }
+                        if t.kind is .StartTag { path.push(move name) }
+                    }
+                    .EndTag => {
+                        if path.is_empty() { fail BadPrices { why: "it is not proper XML" } }
+                        if path.len() == 3 && now is .Some(p) { out.push(p); now = .None }
+                        path.truncate(path.len() - 1)
+                    }
+                    .Text => if path.len() == 5 && now is .Some(p) {
+                        let v: Option<f64> = try std.num.parse_f64(std.text.trim(xml.decode(t.content(buf))))
+                        if path[3] == "buy" && path[4] == "max" { now = .Some(core.Price { type_id: p.type_id, station, buy: v, sell: p.sell }) }
+                        if path[3] == "sell" && path[4] == "min" { now = .Some(core.Price { type_id: p.type_id, station, buy: p.buy, sell: v }) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    if !begun || !path.is_empty() { fail BadPrices { why: "it ends too early" } }
+    move out
+}
+
+fn attribute(t: xml.Token, buf: [u8], name: str) -> str { if t.attr(buf, name) is .Some(a) { a.value(buf) } else { "" } }
+
+fn check_root(name: str, method: str, version: str) fails { BadPrices } {
+    if name != "goonmetrics" { fail BadPrices { why: "it is not from GoonMetrics" } }
+    if method != "price_data" || version != "1.0" { fail BadPrices { why: "it is '$method' version '$version' instead of 'price_data' version '1.0'" } }
+}
+
+fn ask_esi(at: Place, types: [i64]) -> Vec<core.Price> needs { core.Web, std.Log } {
+    let .Some(area) = at.region_id else {
+        std.Log.warn("ESI cannot give prices for station ${at.station}: its region is not known.")
+        return []
+    }
+    let out: Vec<core.Price> = []
+    let warned = false
+    for t in types {
+        let .Some(a) = page("$ESI_URL/$area/orders/?type_id=$t&order_type=all", core.AGENT, "ESI, asked for item $t,") else { continue }
+        // The address names version 1. When CCP retires it, they say so here first.
+        if !a.warning.is_empty() && !warned { warned = true; std.Log.warn("ESI warns about its price service: ${a.warning}") }
+        let p = best_orders(a.body, t, at.station) catch {
+            std.json.Bad { .. } => {
+                std.Log.warn("ESI's prices for item $t cannot be read.")
+                continue
+            }
+        }
+        if p.buy is .Some(_) || p.sell is .Some(_) { out.push(p) }
+    }
+    move out
+}
+
+/// The best orders at this station itself. Others in the region do not count.
+fn best_orders(body: [u8], type_id: i64, station: i64) -> core.Price fails { std.json.Bad } {
+    let out = core.Price { type_id, station }
+    let list = std.json.Cursor.new(body)
+    while list.next_elem()? is .Some(o) {
+        if o.field("location_id")?.as_i64()? != station { continue }
+        let price = o.field("price")?.as_f64()?
+        if o.field("is_buy_order")?.as_bool()? {
+            if !(out.buy is .Some(b) && b >= price) { out.buy = .Some(price) }
+        } else {
+            if !(out.sell is .Some(s) && s <= price) { out.sell = .Some(price) }
+        }
+    }
+    move out
+}

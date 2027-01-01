@@ -1,0 +1,17 @@
+/// The only C in the project: the few things Windows has and Blood does not.
+Package {
+    name: "winhost"
+    version: "0.2.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+    ]
+    ffi: Ffi {
+        symbols: ["wh_*"]
+        windows: Link {
+            c_sources: ["host.c"]
+            libs: ["user32", "advapi32", "shell32", "ole32", "winmm", "winhttp"]
+        }
+    }
+}

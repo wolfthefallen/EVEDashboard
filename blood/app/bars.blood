@@ -1,0 +1,60 @@
+/// Bars under the tabs: each says one thing the user should know and offers what can be done about it.
+namespace evedashboard
+
+@derive(Copy, Eq)
+enum BarKind {
+    /// Something is wrong now. It goes by itself once that is over.
+    Trouble
+    /// The last run did not end well.
+    Crash
+    /// Sessions were added that were mined while the app was closed.
+    Added
+    /// Nothing is saved yet, but there are gamelogs.
+    Older
+    /// There is a newer version.
+    Update
+    /// Anything else worth a line.
+    Note
+}
+
+/// `short` is what fits on a narrow window; empty means the same text.
+@derive(Eq)
+struct Bar { kind: BarKind, text: str, short: str = "" }
+
+/// Shows a bar. One of each kind is enough: the newer one stands in place of the older.
+fn State.put_bar(mut s: State, move b: Bar) {
+    for i in 0..s.bars.len() { if s.bars[i].kind == b.kind { s.bars[i] = move b; return } }
+    s.bars.push(move b)
+}
+
+fn State.close_bar(mut s: State, k: BarKind) { s.bars = [b.clone() for b in s.bars if b.kind != k] }
+
+fn bars(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let narrow = p.narrow(v.width())
+    if s.watch.doing == .CatchingUp && s.watch.long { catching_up(s, mut v, p, narrow) }
+    for i in 0..s.bars.len() {
+        let b = s.bars[i]
+        let bad = b.kind == .Trouble
+        let st = v.style(ui.Style { bg: .Some(if bad { ui.Color.mix_srgb(p.bg, p.warn, 0.18) } else { p.pick }) })
+        v.row("bar$i", ui.Box { min_h: 44.0 * p.z, gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 6.0), style: st }) { mut v =>
+            // The text may need more than one line.
+            v.col("x", ui.Box {}) { mut v => say(mut v, p, "t", if narrow && !b.short.is_empty() { b.short } else { b.text }, 13.5, ui.FACE_SEMIBOLD, p.text) }
+            match b.kind {
+                .Update => btn(mut v, p, "a", "Get it", true, .Ask(.GetUpdate))
+                .Added => btn(mut v, p, "a", "See them", true, .Go(.Sessions))
+                .Older => btn(mut v, p, "a", "Build from game logs", true, .Past(.Open))
+                .Crash => btn(mut v, p, "a", "Open the log", false, .Ask(.ShowLog))
+                _ => ()
+            }
+            if !bad { link_btn(mut v, p, "x", if b.kind == .Update { "Not now" } else { "Close" }, .CloseBar(b.kind)) }
+        }
+    }
+}
+
+fn catching_up(s: State, mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    let st = v.style(ui.Style { bg: .Some(p.pick) })
+    v.row("catching", ui.Box { min_h: 44.0 * p.z, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 6.0), style: st }) { mut v =>
+        cell(mut v, p, "t", if narrow { "Catching up" } else { "Catching up on what you mined while the app was closed" }, .Fill, 13.5, ui.FACE_SEMIBOLD, p.text, false)
+        meter(mut v, "b", if narrow { 90.0 } else { 200.0 }, 4.0, s.watch.progress.to_f32(), p.ice, p.bg)
+    }
+}

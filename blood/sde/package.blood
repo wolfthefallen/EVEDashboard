@@ -1,0 +1,16 @@
+/// EVE's game data: names, volumes and refining recipes, in a small database of its own.
+Package {
+    name: "sde"
+    version: "0.2.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+        Dep { name: "tar", source: .Blood },
+    ]
+    test_deps: [
+        Dep { name: "xz", source: .Blood },
+    ]
+}

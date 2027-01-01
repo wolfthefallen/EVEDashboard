@@ -1,0 +1,119 @@
+/// Colours, type and the small building blocks every screen uses.
+namespace evedashboard
+
+/// Condensed industrial numerals that ship with Windows 10 and later.
+const NUM: u8 = 16u8
+const NUM_BOLD: u8 = 17u8
+
+struct Pal {
+    bg: ui.Color, panel: ui.Color, line: ui.Color, text: ui.Color, dim: ui.Color, faint: ui.Color
+    ice: ui.Color, good: ui.Color, warn: ui.Color, bad: ui.Color
+    act: ui.Color, act_ink: ui.Color, hover: ui.Color, pick: ui.Color
+    kit: ui.tokens.Theme
+    /// The text size as a factor. Everything that must grow with text is measured with it.
+    z: f32
+}
+
+fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// The colours of a theme, for text at `size` percent.
+fn pal(light: bool, size: i64) -> Pal {
+    let z = size.to_f32() / 100.0
+    if light {
+        Pal {
+            bg: rgb(0xF3F5F7u32), panel: rgb(0xFFFFFFu32), line: rgb(0xD9DEE4u32)
+            text: rgb(0x14181Du32), dim: rgb(0x56606Cu32), faint: rgb(0x7A8591u32)
+            ice: rgb(0x0B7FB8u32), good: rgb(0x0E8A63u32), warn: rgb(0xA86200u32), bad: rgb(0xC8324Au32)
+            act: rgb(0x14181Du32), act_ink: rgb(0xFFFFFFu32), hover: rgb(0xE8ECF0u32), pick: rgb(0xE1EEF6u32)
+            kit: ui.tokens.Theme.Light, z
+        }
+    } else {
+        Pal {
+            bg: rgb(0x0E1114u32), panel: rgb(0x161A1Fu32), line: rgb(0x262C33u32)
+            text: rgb(0xEEF2F6u32), dim: rgb(0x9BA6B2u32), faint: rgb(0x75818Eu32)
+            ice: rgb(0x4CC2F5u32), good: rgb(0x5FE0B8u32), warn: rgb(0xF5B04Cu32), bad: rgb(0xFF7A8Au32)
+            act: rgb(0xEEF2F6u32), act_ink: rgb(0x0E1114u32), hover: rgb(0x1D2329u32), pick: rgb(0x15303Eu32)
+            kit: ui.tokens.Theme.Dark, z
+        }
+    }
+}
+
+/// A length that grows with the text size.
+fn Pal.px(p: Pal, pt: f32) -> ui.Sizing { .Fixed { pt: pt * p.z } }
+
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// A table of names and a few numbers gets no wider than this, at normal text size. In a wider one it is hard to
+/// see which number belongs to which name.
+const TABLE_MOST: f32 = 520.0
+
+/// The width of such a table where there is room for `w`.
+fn Pal.table(p: Pal, w: f32) -> f32 { smaller(w, TABLE_MOST * p.z) }
+
+/// True for a window too narrow for two columns.
+fn Pal.narrow(p: Pal, w: f32) -> bool { w < 760.0 * p.z }
+
+fn face(mut v: ui.View<Msg>, p: Pal, size: f32, f: u8, ink: ui.Color, right: bool) -> ui.StyleId {
+    let font = ui.Font.aligned(size * p.z, f, if right { ui.TextAlign.Right } else { ui.TextAlign.Left })
+    font.tabular_digits = true
+    let lift: f32 = if f >= NUM { size * p.z * 0.09 } else { 0.0 }
+    v.style(ui.Style { color: .Some(ink), font, pad: ui.Insets { top: lift } })
+}
+
+/// Hugging text. It wraps when it is wider than its place.
+fn say(mut v: ui.View<Msg>, p: Pal, key: str, s: str, size: f32, f: u8, ink: ui.Color) {
+    v.text(key, s, face(mut v, p, size, f, ink, false))
+}
+
+/// Text in a fixed or filling cell, one line high.
+fn cell(mut v: ui.View<Msg>, p: Pal, key: str, s: str, w: ui.Sizing, size: f32, f: u8, ink: ui.Color, right: bool) {
+    let st = face(mut v, p, size, f, ink, right)
+    v.text_box(key, s, w, p.px(size * 1.4), st)
+}
+
+fn rule(mut v: ui.View<Msg>, p: Pal, key: str) {
+    let st = v.style(ui.Style { bg: .Some(p.line) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// A filled dot used for state.
+fn dot(mut v: ui.View<Msg>, p: Pal, key: str, size: f32, ink: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(ink), radius: size * p.z / 2.0 })
+    v.rect(key, ui.Box { w: p.px(size), h: p.px(size), style: st })
+}
+
+/// The one button shape. `main` is the filled version, one per screen.
+fn btn(mut v: ui.View<Msg>, p: Pal, key: str, label: str, main: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0 * p.z, 7.0 * p.z), radius: 6.0
+        bg: .Some(if main { p.act } else { ui.Color.clear() })
+        hover_bg: .Some(if main { p.act.with_alpha(0.88) } else { p.hover })
+        border_w: 1.0, border: .Some(if main { p.act } else { p.line }), pressed_border: .Some(p.ice)
+        color: .Some(if main { p.act_ink } else { p.text })
+        font: ui.Font.sized(13.0 * p.z, ui.FACE_SEMIBOLD)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+/// A quiet text button.
+fn link_btn(mut v: ui.View<Msg>, p: Pal, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0 * p.z, 5.0 * p.z), radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover)
+        color: .Some(p.dim), hover_color: .Some(p.text), font: ui.Font.sized(12.5 * p.z, ui.FACE_REGULAR)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+fn heading(mut v: ui.View<Msg>, p: Pal, key: str, s: str) {
+    say(mut v, p, key, s, 14.0, ui.FACE_SEMIBOLD, p.text)
+}
+
+/// A thin horizontal bar `w` wide, `share` of it filled. The width does not grow with the text.
+fn meter(mut v: ui.View<Msg>, key: str, w: f32, h: f32, share: f32, ink: ui.Color, ground: ui.Color) {
+    let part = if share > 1.0 { 1.0 } else if share > 0.0 { share } else { 0.0 }
+    let back = v.style(ui.Style { bg: .Some(ground), radius: h / 2.0 })
+    let fore = v.style(ui.Style { bg: .Some(ink), radius: h / 2.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: back }) { mut v =>
+        v.rect("f", ui.Box { w: .Fixed { pt: w * part }, h: .Fixed { pt: h }, style: fore })
+    }
+}

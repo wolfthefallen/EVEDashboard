@@ -1,0 +1,140 @@
+/// How numbers and times are written on screen.
+namespace core
+
+/// `1 session`, `2 sessions`: how many of something, whose name takes an s.
+pub fn some_of(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "${commas(n)} ${what}s" } }
+
+/// Whole number with thousands separators: `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// One decimal place, rounded half up. Negative and non-finite input shows as `0.0`.
+pub fn one_dec(x: f64) -> str {
+    let t = tenths(x)
+    "${t / 10}.${t % 10}"
+}
+
+fn tenths(x: f64) -> u64 {
+    if x > 0.0 && x < 1.0e15 { (x * 10.0 + 0.5).to_u64() } else { 0 }
+}
+
+/// A rate at a glance: one decimal place below a thousand, whole and grouped above.
+pub fn amount(x: f64) -> str { if x < 999.95 { one_dec(x) } else { commas(tenths(x / 10.0)) } }
+
+/// Short form for large amounts: `950`, `12.4K`, `3.6M`, `1.2B`.
+pub fn short(x: f64) -> str {
+    if x >= 999_950_000.0 { return "${one_dec(x / 1.0e9)}B" }
+    if x >= 999_950.0 { return "${one_dec(x / 1.0e6)}M" }
+    if x >= 10_000.0 { return "${one_dec(x / 1000.0)}K" }
+    commas(tenths(x / 10.0))
+}
+
+/// Three digits, which is as exact as a glance gets: `950`, `72.2K`, `2.51M`, `1.14B`. For worth and volume.
+pub fn glance(x: f64) -> str {
+    if x < 999.5 { return "${tenths(x / 10.0)}" }
+    let small = x / 1000.0
+    let k: u64 = 0
+    while small >= 999.5 && k + 1 < UNITS.len() { small = small / 1000.0; k += 1 }
+    let unit = UNITS[k]
+    if small < 9.995 {
+        let h = tenths(small * 10.0)
+        return "${h / 100}.${two(h % 100)}$unit"
+    }
+    if small < 99.95 { "${one_dec(small)}$unit" } else { "${tenths(small / 10.0)}$unit" }
+}
+
+const UNITS: [str; 4] = ["K", "M", "B", "T"]
+
+/// How long ago, for something that happens every few seconds: `4s ago`, `6m ago`, `3h ago`.
+pub fn ago(secs: u64) -> str {
+    if secs < 60 { return "${secs}s ago" }
+    if secs < 3600 { return "${secs / 60}m ago" }
+    "${secs / 3600}h ago"
+}
+
+/// How long ago, for somebody who may have been away for months: `Just now`, `12 minutes ago`, `2 hours ago`,
+/// `Yesterday`, `14 December`, `3 March 2025`.
+pub fn last_seen(at: i64, now: i64) -> str {
+    let mins = (now - at) / MINUTE_MS
+    if mins < 5 { return "Just now" }
+    if mins < 60 { return "$mins minutes ago" }
+    if mins < 120 { return "1 hour ago" }
+    let days = day_number(now) - day_number(at)
+    if days == 0 || mins < 360 { return "${mins / 60} hours ago" }
+    if days == 1 { return "Yesterday" }
+    let day = iso_day(day_number(at))
+    let words = "${field(day, 8, 10)} ${MONTHS[field(day, 5, 7) - 1]}"
+    if day[0..4] == iso_day(day_number(now))[0..4] { words } else { "$words ${day[0..4]}" }
+}
+
+/// `17:06`, in EVE's time.
+pub fn time_of(at: i64) -> str {
+    let whole = iso(at)
+    whole[11..16].clone()
+}
+
+/// `Wed 30 Dec`, in EVE's time.
+pub fn weekday_of(at: i64) -> str {
+    let day = iso_day(day_number(at))
+    "${DAYS[((day_number(at) % 7 + 7) % 7).to_u64()]} ${field(day, 8, 10)} ${MONTHS[field(day, 5, 7) - 1][0..3]}"
+}
+
+/// 1970 began on a Thursday.
+const DAYS: [str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `H:MM:SS`, where the hours keep counting past 24.
+pub fn clock(secs: u64) -> str {
+    "${secs / 3600}:${two(secs / 60 % 60)}:${two(secs % 60)}"
+}
+
+/// `3h 12m`, `48m` or `20s`.
+pub fn dur(secs: u64) -> str {
+    if secs >= 3600 { return "${secs / 3600}h ${secs / 60 % 60}m" }
+    if secs >= 60 { return "${secs / 60}m" }
+    "${secs}s"
+}
+
+const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// `December 2026` for a stored timestamp such as `2026-12-30T18:40:11.000Z`; empty when it is not one.
+pub fn month_of(iso: str) -> str {
+    let m = field(iso, 5, 7)
+    if m < 1 || m > 12 { return "" }
+    "${MONTHS[m - 1]} ${iso[0..4]}"
+}
+
+/// The English name of month 1 to 12.
+pub fn month_name(n: u64) -> str { if n >= 1 && n <= 12 { MONTHS[n - 1].clone() } else { "" } }
+
+/// `4 January 2026`.
+pub fn date_of(at: i64) -> str {
+    let t = iso(at)
+    "${field(t, 8, 10)} ${month_name(field(t, 5, 7))} ${t[0..4]}"
+}
+
+/// `30 Dec, 18:40` for a stored timestamp; empty when it is not one.
+pub fn day_of(iso: str) -> str {
+    let m = field(iso, 5, 7)
+    if m < 1 || m > 12 || iso.len() < 16 || !ascii(iso) { return "" }
+    "${field(iso, 8, 10)} ${MONTHS[m - 1][0..3]}, ${iso[11..16]}"
+}
+
+fn ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) > 127u8 { return false } }
+    true
+}
+
+fn field(iso: str, from: u64, to: u64) -> u64 {
+    if iso.len() < to || !ascii(iso) { return 0 }
+    std.num.parse_u64(iso[from..to]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}

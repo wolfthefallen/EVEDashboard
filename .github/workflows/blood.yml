@@ -1,0 +1,63 @@
+# Checks, tests and builds the Blood app in blood/.
+#
+# Runs when the blood branch is pushed, by hand, and as the first job of ci.yml. It publishes no release: the
+# finished exe is kept as a download on the run's page for two weeks.
+#
+# Blood is downloaded at the exact version blood/workspace.blood names, and refused if its checksum is
+# not the one written here. To move to a newer Blood, change the version and the checksum together with
+# that file. The checksum is in SHA256SUMS.txt on Blood's release page.
+
+name: Blood
+
+on:
+  push:
+    branches: [blood]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.28
+  BLOOD_SHA256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+
+jobs:
+  build:
+    name: Check, test and build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get Blood
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $to = Join-Path $env:RUNNER_TEMP 'blood'
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip" -OutFile $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:BLOOD_SHA256) { throw "Blood's checksum is $hash, not the expected $env:BLOOD_SHA256." }
+          Expand-Archive $zip $to
+          $exe = Get-ChildItem $to -Recurse -Filter blood.exe | Select-Object -First 1
+          if (-not $exe) { throw 'blood.exe is not in the download.' }
+          $exe.DirectoryName >> $env:GITHUB_PATH
+
+      - name: Check that Clang can put files inside the exe
+        shell: pwsh
+        run: |
+          # The game data and sounds are embedded with #embed, which Clang learned in version 19.
+          $text = (clang --version | Select-Object -First 1)
+          if ($text -notmatch 'version (\d+)' -or [int]$Matches[1] -lt 19) { throw "Clang 19 or newer is needed. Found: $text" }
+          $text
+
+      - name: Check, lint, test and build
+        shell: pwsh
+        run: blood/build.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EVEDashboard-blood
+          path: blood/.build/EVEDashboard.exe
+          if-no-files-found: error
+          retention-days: 14

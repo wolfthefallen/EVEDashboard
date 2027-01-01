@@ -1,0 +1,135 @@
+/// What the store task does with whole sessions: files, deleting, combining, and building old ones.
+namespace evedashboard
+
+enum Work {
+    Export { id: str, path: str }
+    Import(str)
+    Delete(str)
+    Combine(Vec<str>)
+    /// The four of the page that builds from gamelogs.
+    ReadPast
+    PlanPast(bool)
+    BuildPast(Picks)
+    StopPast
+    ClosePast
+    /// Makes one session, and with the last says how many there were to be.
+    Make(sessionio.Request)
+    MadeAll { of: u64, stopped: bool }
+}
+
+/// Which work can be done while the app still catches up.
+fn Work.waits(w: Work) -> bool { !(w is .Export { .. } | .StopPast | .ClosePast | .Make(_) | .MadeAll { .. }) }
+
+/// Does it and tells the windows. What cannot be done leaves the store as it was and says why.
+fn Engine.work(mut e: Engine, move w: Work, mut r: Round, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, sql.Db, std.Log } {
+    let what = match w { .Export { .. } => "exported", .Import(_) => "imported", .Delete(_) => "deleted", .Combine(_) => "combined", _ => "built" }
+    let text = e.do_work(move w, wall_ms(), mut r, asks, past, news) catch {
+        store.Refused { reason } => "Nothing was $what. $reason"
+        std.sys.IoError { kind, .. } => "Nothing was $what. Windows could not use the file: ${std.text.show(kind)}."
+        x => "Nothing was $what. The store said: ${why(x)}."
+    }
+    if text.is_empty() { return }
+    std.Log.info(text)
+    tell(news, .Bar(Bar { kind: .Note, text: move text }))
+}
+
+/// The line that tells what was done, or empty when the page itself shows it.
+fn Engine.do_work(mut e: Engine, move w: Work, now: i64, mut r: Round, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>) -> str needs { std.sys.Fs, sql.Db, std.Log } fails { sql.Error, store.Refused, std.sys.IoError } {
+    let idle = e.settings.idle_minutes
+    match move w {
+        .Export { id, path } => {
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(sessionio.export_text(id, VERSION, now)?))?
+            "Exported '${name_of(id)?}' to $path."
+        }
+        .Import(path) => {
+            let text = std.sys.Fs.read(path)?
+            store.keep_past_closed(now)?
+            let got = sessionio.import_text(text, idle * core.MINUTE_MS)?
+            r.show = got.id.clone()
+            if got.known { return "That session is here already, as '${name_of(got.id)?}'." }
+            let id = got.id.clone()
+            if sql"SELECT COUNT(*) FROM market_data WHERE session_id = $id".scalar<i64>()? == 0 { Engine.want_prices([id.clone()])?; e.price_past(now, asks)? }
+            let twice = shared_with(store.saved_spans(now)?, id)
+            let notes = [n.clone() for n in got.notes]
+            if !twice.is_empty() { notes.push("the same pilots mined at the same time in '$twice', so that ore counts twice") }
+            "Imported '${got.name}'${if notes.is_empty() { "" } else { ". Please note: ${std.text.join(notes, "; ")}" }}."
+        }
+        .Delete(id) => {
+            let name = name_of(id)?
+            if e.watch.session == id || !e.rec.is_empty() && e.rec[0].session is .Some(c) && c == id { e.start_fresh(now, news) }
+            let gone = sessionio.remove(id)?
+            r.forget(id)
+            "Deleted '$name'.${if gone.restored > 0 { " The ${core.some_of(gone.restored, "session")} that went into it ${if gone.restored == 1 { "is" } else { "are" }} back." } else { "" }}"
+        }
+        .Combine(ids) => {
+            let made = sessionio.combine(ids, idle, e.game)?
+            Engine.want_prices([made.id.clone()])?
+            e.price_past(now, asks)?
+            r.show = made.id.clone()
+            r.stale = true
+            "Combined ${ids.len()} sessions into '${made.name}'. Deleting that brings them back."
+        }
+        .ReadPast => { let _ = past.send(.Read(e.watch.folder.clone())); "" }
+        .PlanPast(merge) => { let _ = past.send(.Plan { saved: store.saved_spans(now)?, idle_minutes: idle, merge }); "" }
+        .BuildPast(picks) => {
+            store.keep_past_closed(now)?
+            r.result = PastResult {}
+            r.made = []
+            let _ = past.send(.Build { saved: store.saved_spans(now)?, idle_minutes: idle, picks: move picks })
+            ""
+        }
+        .StopPast => { let _ = past.send(.Stop); "" }
+        .ClosePast => { let _ = past.send(.Close); "" }
+        .Make(q) => {
+            // Whatever comes of it, the other task waits for the answer.
+            e.make(move q, mut r) catch {
+                store.Refused { reason } => { std.Log.warn(reason); r.result.failed.push(reason) }
+                x => { std.Log.warn(why(x)); r.result.failed.push("The store said: ${why(x)}.") }
+            }
+            let _ = past.send(.Went)
+            ""
+        }
+        .MadeAll { of, stopped } => {
+            r.result.of = of
+            r.result.stopped = stopped
+            std.Log.info("Built ${r.result.made} of $of sessions from gamelogs, with ${r.result.rows} lines.")
+            tell(news, .Past(.Built(r.result.clone())))
+            if !r.made.is_empty() { r.stale = true; e.price_past(now, asks)? }
+            ""
+        }
+    }
+}
+
+fn Engine.make(e: Engine, move q: sessionio.Request, mut r: Round) needs { sql.Db } fails { sql.Error, store.Refused } {
+    q.name = sessionio.free_name(q.name)?
+    let made = sessionio.build(q, e.game)?
+    r.made.push(made.id.clone())
+    r.result.made += 1
+    r.result.rows += made.parsed
+    // Noted at once, in case the program ends before all are made.
+    Engine.want_prices([made.id.clone()])?
+}
+
+fn name_of(id: str) -> str needs { sql.Db } fails { sql.Error, store.Refused } {
+    let .Some(name) = sql"SELECT name FROM session WHERE session_id = $id".scalar_opt<str>()? else { fail store.Refused { reason: "The session is not there any more." } }
+    name
+}
+
+/// The name of another session in which one of its pilots was at the same time, or empty.
+fn shared_with(all: [core.SavedSpan], id: str) -> str {
+    for a in all {
+        if a.id != id { continue }
+        for b in all {
+            if b.id == id || b.time.start > a.time.stop || a.time.start > b.time.stop { continue }
+            for q in a.pilots { if core.has_pilot(b.pilots, q.id) { return b.name.clone() } }
+        }
+    }
+    ""
+}
+
+/// The windows are not to be told of this session any more.
+fn Round.forget(mut r: Round, id: str) {
+    let _ = r.known.remove(id)
+    if r.open == id { r.open = ""; r.wanted = false }
+    r.stale = true
+}

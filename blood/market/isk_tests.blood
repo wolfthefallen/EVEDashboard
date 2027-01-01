@@ -1,0 +1,78 @@
+namespace market
+
+/// Veldspar gives two minerals; Bitumens gives a material that can be refined itself; the gas nothing.
+fn game() -> core.GameData {
+    let g = core.GameData.new()
+    g.add_ore(core.Product { type_id: 1230, name: "Veldspar", volume: 0.1, portion: 100 })
+    g.add_ore(core.Product { type_id: 45492, name: "Bitumens", volume: 10.0, portion: 100 })
+    g.add_ore(core.Product { type_id: 500, name: "Half-refined", volume: 1.0, portion: 10 })
+    g.add_ore(core.Product { type_id: 25268, name: "Fullerite-C28", volume: 5.0, portion: 1 })
+    g.add_material(1230, core.Material { type_id: 34, units: 415 }, "Tritanium")
+    g.add_material(1230, core.Material { type_id: 35, units: 7 }, "Pyerite")
+    g.add_material(45492, core.Material { type_id: 500, units: 25 }, "Half-refined")
+    g.add_material(500, core.Material { type_id: 34, units: 3 }, "Tritanium")
+    g
+}
+
+fn book(prices: Vec<(i64, f64)>) -> Book {
+    let unit: Map<i64, f64> = Map.new()
+    for p in prices { let _ = unit.insert(p.0, p.1) }
+    Book { unit: move unit }
+}
+
+fn ore(type_id: i64, units: i64, crits: i64) -> core.OreUnits { core.OreUnits { type_id, units, crits } }
+
+fn told_worth(w: core.Worth) -> str { "${w.isk} ${w.crits}: ${std.text.join(["${r.name} ${r.units} ${r.isk}" for r in w.refined], ", ")}" }
+
+test "only whole batches are refined, and the yield rounds down for each ore and material" {
+    let prices = book([(34, 2.0), (35, 10.0)])
+    // 2 batches: 830 and 14 units; at 90.6 % that is 751.98 and 12.684.
+    assert told_worth(worth([ore(1230, 250, 0)], game(), prices, 90.6)) == "1622.0 0.0: Tritanium 751 1502.0, Pyerite 12 120.0"
+    assert told_worth(worth([ore(1230, 99, 0)], game(), prices, 90.6)) == "0.0 0.0: "
+    assert told_worth(worth([], game(), prices, 90.6)) == "0.0 0.0: "
+}
+
+test "criticals are worth what they would give refined alone" {
+    let w = worth([ore(1230, 250, 120)], game(), book([(34, 2.0)]), 100.0)
+    assert w.isk == 1660.0 && w.crits == 830.0 && w.crit_part() == 0.5
+    // 99 critical units are not a batch.
+    assert worth([ore(1230, 250, 99)], game(), book([(34, 2.0)]), 100.0).crits == 0.0
+}
+
+test "what can be refined again is, and ores with the same material add up" {
+    // 100 Bitumens give 25 half-refined, of which 2 batches of 10 give 6 Tritanium.
+    let w = worth([ore(1230, 100, 0), ore(45492, 100, 0)], game(), book([(34, 1.0)]), 100.0)
+    assert told_worth(w) == "421.0 0.0: Tritanium 421 421.0, Pyerite 7 0.0"
+    // Rounded down apart: 207.5 and 3 give 210, not 210.5.
+    assert worth([ore(1230, 100, 0), ore(45492, 100, 0)], game(), book([(34, 1.0)]), 50.0).isk == 210.0
+}
+
+test "gas cannot be refined and counts as itself, which has no price" {
+    let w = worth([ore(25268, 50, 0)], game(), book([(34, 1.0)]), 100.0)
+    assert w.isk == 0.0
+    assert worth([ore(25268, 50, 0)], game(), book([(25268, 3.0)]), 100.0).isk == 150.0
+}
+
+test "the materials that need prices are those at the end of the line" {
+    let both: Vec<i64> = [34, 35]
+    assert materials_of([1230, 45492], game()) == both && materials_of([25268], game())[0] == 25268
+}
+
+fn line(type_id: i64, name: str, units: i64) -> HaulLine { HaulLine { type_id, name: name.clone(), units } }
+
+fn price(type_id: i64, buy: Option<f64>, sell: Option<f64>) -> core.Price { core.Price { type_id, station: 1, buy, sell } }
+
+test "a haul is valued at each station, the best one first" {
+    let haul = merge_haul([line(34, "Tritanium", 100), line(35, "Pyerite", 10), line(34, "tritanium", 50)])
+    assert haul.len() == 2 && haul[0].units == 150 && haul[0].name == "Tritanium"
+    let near = [price(34, .Some(4.0), .Some(6.0)), price(35, .None, .Some(20.0))]
+    let far = [price(34, .Some(5.0), .None)]
+    let all: Vec<HaulWorth> = [value_haul(haul, 1, near, .Buy), value_haul(haul, 2, far, .Buy)]
+    best_first(mut all)
+    assert all[0].station == 2 && all[0].isk == 750.0 && all[0].unpriced == 1
+    assert all[1].isk == 600.0 && all[1].unpriced == 1 && all[1].lines[1].isk is .None
+    assert value_haul(haul, 1, near, .Sell).isk == 1100.0 && value_haul(haul, 1, near, .Sell).unpriced == 0
+    // Split takes the middle, or the only side there is.
+    assert value_haul(haul, 1, near, .Split).isk == 950.0
+    assert value_haul([], 1, near, .Buy).isk == 0.0
+}

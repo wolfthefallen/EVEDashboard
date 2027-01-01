@@ -1,0 +1,82 @@
+namespace core
+
+test "commas groups by three" {
+    assert commas(0) == "0"
+    assert commas(999) == "999"
+    assert commas(1000) == "1,000"
+    assert commas(1234567) == "1,234,567"
+}
+
+test "one_dec rounds half up and hides nonsense" {
+    assert one_dec(0.05) == "0.1"
+    assert one_dec(12.34) == "12.3"
+    assert one_dec(99.96) == "100.0"
+    assert one_dec(-1.0) == "0.0"
+}
+
+test "short switches unit where the rounded number would" {
+    assert short(950.0) == "950"
+    assert short(9_999.0) == "9,999"
+    assert short(12_400.0) == "12.4K"
+    assert short(999_960.0) == "1.0M"
+    assert short(3_583_000.0) == "3.6M"
+    assert short(1_140_000_000.0) == "1.1B"
+}
+
+test "amount drops the decimal once it stops mattering" {
+    assert amount(296.44) == "296.4"
+    assert amount(999.96) == "1,000"
+    assert amount(1178.5) == "1,179"
+}
+
+test "clock keeps counting past a day" {
+    assert clock(0) == "0:00:00"
+    assert clock(8048) == "2:14:08"
+    assert clock(90061) == "25:01:01"
+}
+
+test "dur picks the two largest units" {
+    assert dur(20) == "20s"
+    assert dur(2880) == "48m"
+    assert dur(11520) == "3h 12m"
+}
+
+test "stored timestamps turn into a month and a day" {
+    assert month_of("2026-12-30T18:40:11.000Z") == "December 2026"
+    assert day_of("2026-12-30T18:40:11.000Z") == "30 Dec, 18:40"
+    assert month_of("garbage") == ""
+    assert day_of("2026-13-30T18:40:11.000Z") == ""
+    assert day_of("") == ""
+}
+
+test "glance keeps three digits" {
+    assert glance(0.0) == "0" && glance(-5.0) == "0" && glance(999.4) == "999"
+    assert glance(999.6) == "1.00K" && glance(72_240.0) == "72.2K" && glance(99_960.0) == "100K"
+    assert glance(2_510_000.0) == "2.51M" && glance(357_000_000.0) == "357M" && glance(999_700_000.0) == "1.00B"
+    assert glance(1_140_000_000.0) == "1.14B" && glance(119_000_000_000.0) == "119B" && glance(2.5e15) == "2500T"
+}
+
+test "how long ago is said in the largest unit" {
+    assert ago(4) == "4s ago" && ago(379) == "6m ago" && ago(7300) == "2h ago"
+}
+
+test "when somebody was last seen" {
+    let now = moment(2026, 12, 31, 13, 0, 0) ?? 0
+    assert last_seen(now, now) == "Just now" && last_seen(now + 60_000, now) == "Just now"
+    assert last_seen(now - 12 * MINUTE_MS, now) == "12 minutes ago"
+    assert last_seen(now - 61 * MINUTE_MS, now) == "1 hour ago" && last_seen(now - 150 * MINUTE_MS, now) == "2 hours ago"
+    assert last_seen(now - DAY_MS, now) == "Yesterday"
+    assert last_seen(moment(2026, 12, 14, 9, 0, 0) ?? 0, now) == "14 December"
+    assert last_seen(moment(2025, 3, 3, 9, 0, 0) ?? 0, now) == "3 March 2025"
+    let early = moment(2026, 12, 31, 1, 0, 0) ?? 0
+    assert last_seen(early - 3 * 60 * MINUTE_MS, early) == "3 hours ago"
+}
+
+test "days have the right name" {
+    assert weekday_of(moment(2026, 12, 30, 18, 40, 0) ?? 0) == "Wed 30 Dec" && weekday_of(0) == "Thu 1 Jan"
+    assert time_of(moment(2026, 12, 30, 18, 40, 59) ?? 0) == "18:40"
+}
+
+test "one of something has no s" {
+    assert some_of(0, "session") == "0 sessions" && some_of(1, "pilot") == "1 pilot" && some_of(1200, "hour") == "1,200 hours"
+}

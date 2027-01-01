@@ -1,0 +1,70 @@
+/// Keeping the game data up to date from everef.net.
+namespace sde
+
+const ARCHIVE_URL: str = "https://data.everef.net/reference-data/reference-data-latest.tar.xz"
+const ONE_DAY: i64 = 86_400_000
+
+/// How a check for newer game data ended.
+@derive(Eq)
+pub enum Checked {
+    /// The last check was less than a day ago.
+    NotDue
+    /// There is nothing newer.
+    Same
+    /// Newer data is in place. Read it again.
+    Newer
+    /// It did not work, and nothing was changed.
+    Failed(str)
+}
+
+/// Looks for newer game data for the file at `path`, at most once a day, and brings it in. Takes up to a
+/// minute or so when there is some.
+///
+/// The server's date changes although the data does not, so the archive counts as the same while its size
+/// is, and also when it was built at the same moment as ours.
+pub fn update(path: str, now: i64, at_least: u64 = TYPES_AT_LEAST) -> Checked needs { core.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let done = look(path, now, at_least) catch {
+        BadArchive { why } => .Failed("The archive cannot be read: $why")
+        core.NoAnswer { why } => .Failed(why)
+        std.sys.IoError { kind, .. } => .Failed("A file could not be read or written: ${std.text.show(kind)}")
+        e => .Failed("The game data could not be opened: ${std.text.show(e)}")
+    }
+    match done {
+        .Failed(why) => std.Log.warn("The game data was not updated. $why")
+        .Newer => std.Log.info("The game data was updated.")
+        _ => ()
+    }
+    move done
+}
+
+fn look(path: str, now: i64, at_least: u64) -> Checked needs { core.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.NoAnswer, sql.Error, std.sys.IoError, BadArchive } {
+    store.ready_index(path)?
+    provide { sql.sqlite.Open(path, trusted: true) } {
+        ensure_schema()?
+        if sql"SELECT at FROM checked WHERE id = 1".scalar_opt<i64>()? is .Some(at) && at <= now && now - at < ONE_DAY { return .NotDue }
+        let had = sql"SELECT size FROM checked WHERE id = 1".scalar_opt<i64>()? ?? 0
+        let size = core.Web.length(ARCHIVE_URL, core.AGENT)?.to_i64()
+        if size == had { remember(now, size)?; return .Same }
+        let folder = "$path.download"
+        sweep(folder)?
+        std.sys.Fs.make_dir_all(folder)?
+        defer { sweep(folder) catch { std.sys.IoError { kind, .. } => std.Log.warn("$folder could not be removed: ${std.text.show(kind)}") } }
+        let archive = std.path.join(folder, "everef.tar.xz")
+        let got = core.Web.save(ARCHIVE_URL, core.AGENT, archive)?.to_i64()
+        let ours = sql"SELECT build_time FROM meta WHERE id = 1".scalar_opt<str>()? ?? ""
+        if archive_build_time(archive)? == ours { remember(now, got)?; return .Same }
+        let n = import_archive(archive, at_least)?
+        remember(now, got)?
+        std.Log.info("Read ${n.types} items and ${n.materials} refined materials from everef.net.")
+        .Newer
+    }
+}
+
+fn remember(now: i64, size: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO checked (id, at, size) VALUES (1, $now, $size) ON CONFLICT(id) DO UPDATE SET at = excluded.at, size = excluded.size".exec()?
+}
+
+/// Removes our own download folder, also one that a crash left behind.
+fn sweep(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+}

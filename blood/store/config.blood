@@ -1,0 +1,60 @@
+/// `config.yaml`: the one choice that is needed before the store is open, where EVE writes its gamelogs.
+namespace store
+
+/// Where the gamelogs are.
+@derive(Eq)
+pub enum LogFolder {
+    /// The user's own choice. It may not exist.
+    Chosen(str)
+    /// There is no config file, and EVE's usual folder exists.
+    Usual(str)
+    /// There is no config file, and EVE's usual folder does not exist.
+    Missing(str)
+}
+
+/// Reads the config file. `usual` is where EVE puts gamelogs by itself. A file that is there but makes
+/// no sense is refused rather than ignored, so a typing mistake does not silently watch another folder.
+pub fn log_folder(config: str, usual: str) -> LogFolder needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Refused } {
+    if !std.sys.Fs.exists(config)? {
+        if std.sys.Fs.exists(usual)? { return .Usual(usual.clone()) }
+        return .Missing(usual.clone())
+    }
+    let text = std.sys.Fs.read_text(config) catch {
+        std.Malformed { .. } => fail Refused { reason: "$config is not a text file." }
+        std.sys.IoError { kind, .. } => fail Refused { reason: "$config could not be read: ${std.text.show(kind)}" }
+    }
+    let doc = yaml.parse(text) catch { yaml.Error { msg, line, .. } => fail Refused { reason: "$config has a mistake in line $line: $msg" } }
+    let found: Option<str> = .None
+    if doc.root_id() is .Some(root) && doc.get(root, "gamelog_path") is .Some(id) { found = doc.as_str(id) }
+    let path = std.text.trim(found ?? "")
+    if path.is_empty() || path == "~" || path == "null" {
+        fail Refused { reason: "$config does not say where the gamelogs are. It needs a line like: gamelog_path: C:\\EVE\\logs\\Gamelogs" }
+    }
+    .Chosen(expand(path))
+}
+
+/// Writes the choice, whole or not at all.
+pub fn save_log_folder(config: str, folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Between single quotes only the quote itself is special.
+    let quoted = std.text.replace(folder, "'", "''")
+    std.sys.Fs.write_atomic(config, std.bytes.of_str("gamelog_path: '$quoted'\n"))?
+}
+
+/// Puts the value in place of each `%NAME%`. A name Windows does not know stays as it is.
+fn expand(text: str) -> str needs { std.sys.Env } {
+    let parts = std.text.split(text, "%")
+    let out = parts[0].clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        if i + 1 < parts.len() && std.sys.Env.var(parts[i]) is .Some(value) {
+            out.push(value)
+            out.push(parts[i + 1])
+            i += 2
+        } else {
+            out.push("%")
+            out.push(parts[i])
+            i += 1
+        }
+    }
+    out
+}
