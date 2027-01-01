@@ -55,8 +55,8 @@ The shape of the SQLite database that holds EVE Static Data Export information a
 │ volume       REAL     NOT NULL    -- m³ per unit               │     │
 │ portion_size INTEGER  NOT NULL    -- units per refining batch  │     │
 │ is_ore       INTEGER  NOT NULL    -- 0 or 1                    │     │
-│ icon_id      INTEGER  NULL        -- nullable; future widgets  │     │
-│ IDX(name)        ◄── name → type_id (Haul Value paste resolver)│     │ FK
+│ icon_id      INTEGER  NULL        -- nullable; not used yet    │     │
+│ IDX(name)        ◄── name → type_id (pasted item lists)        │     │ FK
 │ IDX(group_id)                                                  │     │ (twice — see below)
 │ IDX(is_ore)                ◄── lookup-startup filter           │     │
 └────────────────────────────────────────────────────────────────┘     │
@@ -125,7 +125,7 @@ CREATE TABLE type_materials (
 CREATE INDEX idx_type_materials_material_type_id ON type_materials(material_type_id);
 ```
 
-`EveDashboard.Sde.Schema.SchemaInitializer.EnsureSchemaAsync` runs the DDL above on every launch (every `CREATE` is `IF NOT EXISTS`), then adds `meta.last_modified` and `meta.etag` via `ALTER TABLE ... ADD COLUMN` on any store created before those columns existed (the shipped fallback included) — the column list is pre-checked so an already-migrated store is a no-op.
+`sde/schema.blood` runs the DDL above on every launch (every `CREATE` is `IF NOT EXISTS`), then adds `meta.last_modified` and `meta.etag` via `ALTER TABLE ... ADD COLUMN` on any store created before those columns existed (the shipped fallback included) — the column list is pre-checked so an already-migrated store is a no-op.
 
 ---
 
@@ -146,7 +146,7 @@ WHERE m.type_id = 1230;
 
 One JOIN-and-multiply per query. No pre-computed refining table to maintain.
 
-**Refined-material names are cached at load.** `SqliteSdeLookup.LoadAsync` also reads each refined output's `types.name` (via the recipe JOIN above) into a small `type_id -> name` cache, exposed through `ISdeLookup.TryGetRefinedMaterialName`. This is needed because the ore/gas `MiningProduct` cache deliberately does NOT include refined outputs (Tritanium etc.), and the live + reporting "Refined output" widgets need their display names. No schema change — the names already live in `types`.
+**Names, volumes and recipes are kept in memory** (`core.GameData`, read by `sde/lookup.blood`), because every mined line needs them.
 
 ---
 
@@ -157,14 +157,14 @@ The dashboard only persists what it actually reads or computes against. Everythi
 **Skipped fields on `types`:**
 - `description` (multilingual paragraphs, never displayed)
 - `mass`, `packaged_volume`, `capacity`, `radius` (no current use case)
-- `ore_variations` (names resolve directly by `types.name` — the parser through the in-memory ore/gas cache, the Haul Value paste box through `idx_types_name`; variants are just other types)
+- `ore_variations` (names resolve directly by `types.name` — variants are just other types)
 - `required_skills` (gameplay info we don't display or use)
 - `dogma_attributes` (game-mechanics attributes; not relevant to mining stats)
 - `base_price` (real market prices come from the selected market source — GoonMetrics or ESI — not the SDE base price)
 - `market_group_id` (UI hierarchy info; not used)
 - `description` localisations beyond English
 
-**`icon_id` is kept** — for future widgets that render icons instead of text labels.
+**`icon_id` is kept** — for showing icons instead of names one day.
 
 **Skipped JSON files (not imported):**
 - `market_groups.json`, `type_bonus.json`, `masteries.json`, `type_dogma.json`, `dogma_attributes.json`, `dogma_effects.json`, `meta_groups.json`, `mutaplasmids.json`, `skills.json`, `units.json`, `blueprints.json`, `icons.json`, `regions.json`, `schematics.json`. Each gets imported when a feature needs it.

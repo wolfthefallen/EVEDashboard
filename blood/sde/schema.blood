@@ -1,0 +1,61 @@
+/// The game data's tables, those of version 0.1 letter for letter, and one of our own.
+namespace sde
+
+/// `is_ore` marks everything that can be mined and refined. `type_materials` says what one refining
+/// batch gives.
+const TABLES: str = """
+    CREATE TABLE IF NOT EXISTS meta (
+        id               INTEGER PRIMARY KEY CHECK (id = 1),
+        build_time       TEXT NOT NULL,
+        esi_sha256       TEXT,
+        sde_sha256       TEXT,
+        hoboleaks_sha256 TEXT,
+        last_modified    TEXT,
+        etag             TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS categories (
+        category_id INTEGER PRIMARY KEY,
+        name        TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS groups (
+        group_id    INTEGER PRIMARY KEY,
+        category_id INTEGER NOT NULL REFERENCES categories(category_id),
+        name        TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_groups_category_id ON groups(category_id);
+
+    CREATE TABLE IF NOT EXISTS types (
+        type_id      INTEGER PRIMARY KEY,
+        group_id     INTEGER NOT NULL REFERENCES groups(group_id),
+        name         TEXT    NOT NULL,
+        volume       REAL    NOT NULL,
+        portion_size INTEGER NOT NULL,
+        is_ore       INTEGER NOT NULL CHECK (is_ore IN (0, 1)),
+        icon_id      INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_types_name     ON types(name);
+    CREATE INDEX IF NOT EXISTS idx_types_group_id ON types(group_id);
+    CREATE INDEX IF NOT EXISTS idx_types_is_ore   ON types(is_ore);
+
+    CREATE TABLE IF NOT EXISTS type_materials (
+        type_id          INTEGER NOT NULL REFERENCES types(type_id),
+        material_type_id INTEGER NOT NULL REFERENCES types(type_id),
+        quantity         INTEGER NOT NULL,
+        PRIMARY KEY (type_id, material_type_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_type_materials_material_type_id ON type_materials(material_type_id);
+    """
+
+/// When everef.net was last asked, and how big its archive was then. Version 0.1 has no such table and
+/// takes no notice of it.
+const CHECKED: str = "CREATE TABLE IF NOT EXISTS checked (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, size INTEGER NOT NULL)"
+
+/// Makes the tables, or adds what an older file does not have yet.
+pub fn ensure_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(TABLES)?
+    let _ = sql.exec(CHECKED, [])?
+    store.add_column("meta", "last_modified", "TEXT")?
+    store.add_column("meta", "etag", "TEXT")?
+}

@@ -1,0 +1,153 @@
+namespace store
+
+/// All settings in one line.
+fn plain(s: Settings) -> str {
+    let theme = if s.theme == .Dark { "dark" } else { "light" }
+    let mode = match s.price_mode { .Buy => "buy", .Sell => "sell", .Split => "split" }
+    let source = match s.price_source { .GoonMetrics => "goon", .Esi => "esi" }
+    "$theme $mode $source ${s.refining_yield} ${s.station} ${s.idle_minutes} ${s.sound} ${s.volume} ${s.crystals}"
+}
+
+/// The settings only this app has.
+fn new_ones(s: Settings) -> str { "${s.keep_running} ${s.text_size} [${s.columns}] [${s.widths}] ${s.icon_told} ${s.autostart_asked}" }
+
+test "what only this app stores comes back too, and has limits" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        let s = load_settings()?
+        assert new_ones(s) == "true 100 [] [] false false"
+        change_setting(mut s, .KeepRunning(false))?
+        change_setting(mut s, .TextSize(120))?
+        change_setting(mut s, .Columns("[1]"))?
+        change_setting(mut s, .Widths("[2]"))?
+        change_setting(mut s, .IconTold)?
+        change_setting(mut s, .AutostartAsked)?
+        assert new_ones(load_settings()?) == "false 120 [[1]] [[2]] true true" && core.LogKept.lines().is_empty()
+        change_setting(mut s, .TextSize(500))?
+        assert load_settings()?.text_size == 150 && core.LogKept.lines().len() == 1
+        write_setting("keep_running_when_closed", "zebra")?
+        assert load_settings()?.keep_running && core.LogKept.lines().len() == 2
+    }
+}
+
+test "a store without settings gives the defaults and no warnings" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        assert plain(load_settings()?) == "dark buy goon 90.6 60003760 5 true 65 all"
+        assert core.LogKept.lines().is_empty()
+    }
+}
+
+test "every setting comes back as it was stored" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        seed_stations()?
+        let s = load_settings()?
+        change_setting(mut s, .Theme(.Light))?
+        change_setting(mut s, .PriceMode(.Split))?
+        change_setting(mut s, .PriceSource(.Esi))?
+        change_setting(mut s, .RefiningYield(72.4))?
+        change_setting(mut s, .Station(60_008_494))?
+        change_setting(mut s, .IdleMinutes(12))?
+        change_setting(mut s, .Sound(false))?
+        change_setting(mut s, .Volume(0))?
+        change_setting(mut s, .Crystals("nocxite"))?
+        assert plain(s) == "light split esi 72.4 60008494 12 false 0 nocxite"
+        assert plain(load_settings()?) == plain(s)
+        change_setting(mut s, .Theme(.Dark))?
+        change_setting(mut s, .PriceMode(.Sell))?
+        change_setting(mut s, .PriceSource(.GoonMetrics))?
+        assert plain(load_settings()?) == "dark sell goon 72.4 60008494 12 false 0 nocxite"
+        assert core.LogKept.lines().is_empty()
+    }
+}
+
+test "a number outside its limits becomes the nearest allowed one, with a warning" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        let s = Settings {}
+        change_setting(mut s, .RefiningYield(95.0))?
+        change_setting(mut s, .IdleMinutes(0))?
+        change_setting(mut s, .Volume(101))?
+        assert plain(s) == "dark buy goon 90.6 60003760 1 true 100 all"
+        change_setting(mut s, .RefiningYield(10.0))?
+        change_setting(mut s, .IdleMinutes(61))?
+        change_setting(mut s, .Volume(0 - 1))?
+        assert plain(load_settings()?) == "dark buy goon 50.0 60003760 60 true 0 all"
+        assert core.LogKept.lines().len() == 6
+        write_setting("auto_pause_idle_minutes", "999")?
+        write_setting("auto_pause_sound_volume", "-5")?
+        let read = load_settings()?
+        assert read.idle_minutes == 60 && read.volume == 0
+        assert core.LogKept.lines().len() == 8
+    }
+}
+
+test "a stored value that means nothing gives the default, with a warning" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        for key in ["theme", "price_mode", "price_source", "refining_yield_percent", "selected_station_id", "auto_pause_idle_minutes", "auto_pause_sound_enabled", "auto_pause_sound_volume"] {
+            write_setting(key, "zebra")?
+        }
+        assert plain(load_settings()?) == "dark buy goon 90.6 60003760 5 true 65 all"
+        assert core.LogKept.lines().len() == 8
+    }
+}
+
+test "a station that is no longer in the list gives Jita, with a warning" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        write_setting("selected_station_id", "123")?
+        assert load_settings()?.station == JITA
+        assert core.LogKept.lines().len() == 1
+    }
+}
+
+test "a window's place is kept in the words of version 0.1" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        assert load_place("window_geometry")? is .None
+        let g = Geometry { width: 1553.6, height: 700.0, left: 0.0 - 10.5, top: 0.0, is_maximized: true }
+        save_place("window_geometry", g)?
+        assert load_place("window_geometry")? == .Some(g)
+        write_setting("window_geometry", "{\"Width\":1553.6000000000001,\"Height\":1740,\"Left\":5,\"Top\":0,\"IsMaximized\":false}")?
+        assert load_place("window_geometry")? is .Some(old) && old.height == 1740.0 && !old.is_maximized
+        assert core.LogKept.lines().is_empty()
+        write_setting("window_geometry", "not json")?
+        assert load_place("window_geometry")? is .None
+        assert core.LogKept.lines().len() == 1
+    }
+}
+
+test "stations can be added, changed and removed" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        ensure_schema()?
+        assert stations()?.is_empty() && station_of(5)? is .None
+        add_station(Station { id: 5, system: "Zeta", name: "Last" })?
+        add_station(Station { id: 9, system: "Alpha", name: "First", region_id: .Some(1), region_name: .Some("North") })?
+        let all = stations()?
+        assert all.len() == 2 && all[0].system == "Alpha" && all[0].region_name == .Some("North")
+        assert all[1].region_id is .None && all[1].region_name is .None
+        let again = try add_station(Station { id: 5, system: "Other", name: "Taken" })
+        assert again is .Err(.UniqueViolation)
+        update_station(Station { id: 5, system: "Beta", name: "Moved" })?
+        assert station_of(5)? is .Some(b) && b.system == "Beta" && b.name == "Moved"
+        update_station(Station { id: 77, system: "None", name: "None" })?
+        remove_station(77)?
+        assert stations()?.len() == 2
+        remove_station(5)?
+        assert stations()?.len() == 1
+    }
+}
+
+test "the trade hubs come back when removed, the player structure does not" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        ensure_schema()?
+        seed_stations()?
+        assert std.text.join([s.system.clone() for s in stations()?], " ") == "Amarr C-J6MT Dodixie Jita Rens"
+        for s in stations()? { remove_station(s.id)? }
+        seed_stations()?
+        seed_stations()?
+        assert std.text.join([s.system.clone() for s in stations()?], " ") == "Amarr Dodixie Jita Rens"
+    }
+}

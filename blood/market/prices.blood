@@ -1,0 +1,70 @@
+/// The prices each session keeps. A session's worth never changes afterwards, whatever ore costs later.
+namespace market
+
+/// An item the market has no price for is asked for again after this long, not sooner.
+const RETRY_MS: i64 = 900_000
+
+/// When each item was last asked for, for the session under way. Not stored: a restart asks again.
+pub struct Asked { priv session: str, priv at: Map<i64, i64> }
+
+/// Nothing has been asked for yet.
+pub fn Asked.new() -> Asked { Asked { session: "", at: Map.new() } }
+
+fn Asked.note(mut a: Asked, session: str, types: [i64], now: i64) {
+    if a.session != session {
+        a.session = session.clone()
+        a.at = Map.new()
+    }
+    for t in types { let _ = a.at.insert(t, now) }
+}
+
+/// Everything, whatever is known already: for a session that starts running and for a change of station.
+pub fn Asked.all(mut a: Asked, session: str, types: [i64], now: i64) -> Vec<i64> {
+    a.note(session, types, now)
+    types.to_vec()
+}
+
+/// Only the items that still have no usable price, and that were not asked for lately.
+pub fn Asked.gaps(mut a: Asked, session: str, types: [i64], mode: core.PriceMode, now: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for t in types {
+        if a.session == session && a.at.lookup(t) is .Some(then) && now - then < RETRY_MS { continue }
+        if latest(session, t)? is .Some(p) && core.price_covers(p.buy, p.sell, mode) { continue }
+        out.push(t)
+    }
+    a.note(session, out, now)
+    move out
+}
+
+@derive(sql.Row, Copy)
+struct Pair { buy: Option<f64>, sell: Option<f64> }
+
+/// The newest price a session has for an item, from whichever station it came.
+fn latest(session: str, type_id: i64) -> Option<Pair> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT isk_buy AS buy, isk_sell AS sell FROM market_data WHERE session_id = $session AND type_id = $type_id ORDER BY fetched_at DESC LIMIT 1".query_opt<Pair>()?
+}
+
+/// Keeps prices with a session.
+pub fn save_prices(session: str, prices: [core.Price], now: i64) needs { sql.Db } fails { sql.Error } {
+    for p in prices { save_price(session, p, core.iso_offset(now))? }
+}
+
+fn save_price(session: str, p: core.Price, at: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO market_data (type_id, station_id, session_id, fetched_at, isk_buy, isk_sell) VALUES (${p.type_id}, ${p.station}, $session, $at, ${p.buy}, ${p.sell})".exec()?
+}
+
+/// One session's prices for one price mode. Reads each from the store once.
+pub struct Book { priv unit: Map<i64, f64> }
+
+/// The session's prices for these materials.
+pub fn read_book(session: str, materials: [i64], mode: core.PriceMode) -> Book needs { sql.Db } fails { sql.Error } {
+    let out: Map<i64, f64> = Map.new()
+    for t in materials {
+        let .Some(p) = latest(session, t)? else { continue }
+        if core.pick_price(p.buy, p.sell, mode) is .Some(isk) { let _ = out.insert(t, isk) }
+    }
+    Book { unit: move out }
+}
+
+/// What one unit costs, or nothing when the session has no price for it.
+pub fn Book.price(b: Book, type_id: i64) -> Option<f64> { b.unit.lookup(type_id) }

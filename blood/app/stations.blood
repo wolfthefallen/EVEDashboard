@@ -1,0 +1,74 @@
+/// The stations prices can come from. The picked one values live sessions.
+namespace evedashboard
+
+fn labelled(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str, w: f32, e: Entry) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 5.0 }) { mut v =>
+        say(mut v, p, "l", label, 12.5, ui.FACE_REGULAR, p.dim)
+        entry(mut v, p, "e", label, value, .Fill, true, e)
+    }
+}
+
+fn stations_page(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let wide: f32 = if narrow { w - 32.0 } else { smaller(720.0 * p.z, w - 32.0) }
+    v.scroll("stations", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 22.0) }) { mut v => v.col("mid", ui.Box { align: .Center }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 18.0 }) { mut v =>
+            back(mut v, p, "settings")
+            v.col("t", ui.Box { gap: 3.0 }) { mut v =>
+                say(mut v, p, "a", "Stations", 24.0, NUM_BOLD, p.text)
+                // One line, whatever it says, so that the list does not jump away from under the mouse.
+                let note = price_note(s)
+                let usual = if narrow { "Pick one to price live sessions." } else { "The picked one prices your live sessions." }
+                cell(mut v, p, "b", if note.is_empty() { usual } else { note }, .Fill, 14.0, ui.FACE_REGULAR, if s.watch.prices == .Missing { p.warn } else { p.dim }, false)
+            }
+            v.col("rows", ui.Box { gap: 0.0 }) { mut v => for i in 0..s.stations.len() { station_row(s, i, mut v, p) } }
+            heading(mut v, p, "h", "Add a station")
+            add_form(s, mut v, p, wide, narrow)
+            v.row("go", ui.Box { gap: 14.0, align: .Center }) { mut v =>
+                btn(mut v, p, "a", "Add station", true, .AddStation)
+                if !s.station_note.is_empty() { v.col("n", ui.Box {}) { mut v => say(mut v, p, "t", s.station_note, 13.0, ui.FACE_REGULAR, p.warn) } }
+            }
+        }
+    } }
+}
+
+fn station_row(s: State, i: u64, mut v: ui.View<Msg>, p: Pal) {
+    let q = s.stations[i]
+    let on_it = q.id == s.set.station
+    rule(mut v, p, "l$i")
+    let st = v.style(ui.Style { bg: .Some(if on_it { p.pick } else { ui.Color.clear() }), hover_bg: .Some(if on_it { p.pick } else { p.hover }), pressed_bg: .Some(p.hover) })
+    v.row("s$i", ui.Box { h: p.px(50.0), gap: 12.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Set(.Station(q.id)))
+        v.describe_radio(on_it)
+        dot(mut v, p, "d", 10.0, if on_it { p.ice } else { p.line })
+        v.col("x", ui.Box { gap: 1.0 }) { mut v =>
+            say(mut v, p, "a", q.system, 14.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, p, "b", q.name, 12.0, ui.FACE_REGULAR, p.dim)
+        }
+        // The four trade hubs come back at every start, so removing them would only confuse.
+        if !store.is_hub(q.id) { btn(mut v, p, "r", "Remove", false, .DropStation(q.id)) }
+    }
+}
+
+fn add_form(s: State, mut v: ui.View<Msg>, p: Pal, wide: f32, narrow: bool) {
+    let t = s.typed
+    if narrow {
+        labelled(mut v, p, "f1", "Station ID", t.id, wide, .StationId)
+        labelled(mut v, p, "f2", "Station name", t.name, wide, .StationName)
+        labelled(mut v, p, "f3", "System", t.system, wide, .StationSystem)
+        labelled(mut v, p, "f4", "Region", t.region_name, wide, .StationRegion)
+        labelled(mut v, p, "f5", "Region ID, for ESI prices", t.region_id, wide, .StationRegionId)
+        return
+    }
+    let third = (wide - 24.0) / 3.0
+    v.row("r1", ui.Box { gap: 12.0 }) { mut v =>
+        labelled(mut v, p, "f1", "Station ID", t.id, third, .StationId)
+        labelled(mut v, p, "f2", "Station name", t.name, third * 2.0 + 12.0, .StationName)
+    }
+    v.row("r2", ui.Box { gap: 12.0 }) { mut v =>
+        labelled(mut v, p, "f3", "System", t.system, third, .StationSystem)
+        labelled(mut v, p, "f4", "Region", t.region_name, third, .StationRegion)
+        labelled(mut v, p, "f5", "Region ID, for ESI prices", t.region_id, third, .StationRegionId)
+    }
+}

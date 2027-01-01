@@ -1,0 +1,126 @@
+/// Settings: one page, saved as one changes it.
+namespace evedashboard
+
+const TEXT_SIZES: [i64; 3] = [90, 100, 120]
+
+fn picked(sizes: [i64], now: i64) -> u64 {
+    for i in 0..sizes.len() { if sizes[i] == now { return i } }
+    // A size from somewhere else is shown as none of them.
+    sizes.len()
+}
+
+fn group(mut v: ui.View<Msg>, p: Pal, key: str, title: str, wide: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed { pt: wide }, gap: 6.0 }) { mut v =>
+        heading(mut v, p, "h", title)
+        rule(mut v, p, "r")
+        body(mut v)
+    }
+}
+
+fn station_name(s: State, narrow: bool) -> str {
+    for st in s.stations { if st.id == s.set.station { return if narrow { st.system.clone() } else { "${st.system} ${short_name(st.name)}" } } }
+    "Pick one"
+}
+
+/// `IV - Moon 4` from `IV - Moon 4 - Caldari Navy Assembly Plant`.
+fn short_name(name: str) -> str {
+    let parts = std.text.split(name, " - ")
+    if parts.len() > 2 { "${parts[0]} - ${parts[1]}" } else { name.clone() }
+}
+
+/// What the last attempt to get prices for the chosen station came to.
+fn price_note(s: State) -> str {
+    match s.watch.prices { .Fine => "", .Asking => "Asking for prices", .Missing => no_prices(s) }
+}
+
+fn settings(s: State, mut v: ui.View<Msg>, p: Pal) {
+    if s.page == .Stations { stations_page(s, mut v, p); return }
+    if s.page == .Licences { licences_page(mut v, p); return }
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let wide: f32 = if narrow { w - 32.0 } else { smaller(720.0 * p.z, w - 56.0) }
+    v.scroll("set", ui.Box { h: .Fill, pad: ui.Insets.xy(if narrow { 16.0 } else { 28.0 }, 22.0) }) { mut v => v.col("mid", ui.Box { gap: 20.0, align: if narrow { .Start } else { .Center } }) { mut v =>
+        group(mut v, p, "a", "Prices", wide) { mut v => price_settings(s, mut v, p, narrow) }
+        group(mut v, p, "b", "When mining stops", wide) { mut v => stop_settings(s, mut v, p) }
+        group(mut v, p, "c", "App", wide) { mut v => app_settings(s, mut v, p, narrow) }
+    } }
+}
+
+fn price_settings(s: State, mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    setting(mut v, p, "src", "Price source", "") { mut v =>
+        segs(mut v, p, "s", ["GoonMetrics", "ESI"], if s.set.price_source == .Esi { 1 } else { 0 }, [.Set(.PriceSource(.GoonMetrics)), .Set(.PriceSource(.Esi))])
+    }
+    setting(mut v, p, "mode", "Value ore at", "") { mut v =>
+        let at: u64 = match s.set.price_mode { .Buy => 0, .Sell => 1, .Split => 2 }
+        segs(mut v, p, "s", ["Buy orders", "Sell orders", "Split"], at, [.Set(.PriceMode(.Buy)), .Set(.PriceMode(.Sell)), .Set(.PriceMode(.Split))])
+    }
+    setting(mut v, p, "stn", "Station", price_note(s)) { mut v => btn(mut v, p, "b", station_name(s, narrow), false, .Show(.Stations)) }
+    let typed = s.typed.yield_text ?? core.one_dec(s.set.refining_yield)
+    let good = s.typed.yield_text is .None || yield_of(typed) is .Some(_)
+    setting(mut v, p, "yield", "Refining yield", if good { "" } else { "A number from 50 to 90.6" }) { mut v =>
+        entry(mut v, p, "e", "Refining yield in percent", typed, p.px(70.0), good, .Yield)
+        say(mut v, p, "u", "%", 13.0, ui.FACE_REGULAR, p.dim)
+    }
+}
+
+fn stop_settings(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let typed = s.typed.idle ?? "${s.set.idle_minutes}"
+    let good = minutes_of(typed) is .Some(_)
+    setting(mut v, p, "idle", "Pause after", if good { "Mining again resumes the session by itself." } else { "A whole number from 1 to 60" }) { mut v =>
+        entry(mut v, p, "e", "Minutes without ore", typed, p.px(54.0), good, .Idle)
+        say(mut v, p, "u", if typed == "1" { "minute" } else { "minutes" }, 13.0, ui.FACE_REGULAR, p.dim)
+    }
+    setting(mut v, p, "snd", "Play a sound", "When mining stops, and when it starts again.") { mut v =>
+        volume_line(mut v, p, "vol", 120.0 * p.z, s.set.volume, s.set.sound)
+        toggle(mut v, p, "t", "Play a sound", s.set.sound, .Set(.Sound(!s.set.sound)))
+    }
+}
+
+fn app_settings(s: State, mut v: ui.View<Msg>, p: Pal, narrow: bool) {
+    setting(mut v, p, "theme", "Theme", "") { mut v =>
+        segs(mut v, p, "s", ["Dark", "Light"], if s.set.theme == .Light { 1 } else { 0 }, [.Set(.Theme(.Dark)), .Set(.Theme(.Light))])
+    }
+    setting(mut v, p, "size", "Text size", "") { mut v =>
+        segs(mut v, p, "s", ["Small", "Normal", "Large"], picked(TEXT_SIZES, s.set.text_size), [.Set(.TextSize(TEXT_SIZES[0])), .Set(.TextSize(TEXT_SIZES[1])), .Set(.TextSize(TEXT_SIZES[2]))])
+    }
+    setting(mut v, p, "keep", "Keep running when I close the window", if narrow { "As an icon beside the clock." } else { "It carries on recording, as a small icon beside the clock." }) { mut v =>
+        toggle(mut v, p, "t", "Keep running when I close the window", s.set.keep_running, .Set(.KeepRunning(!s.set.keep_running)))
+    }
+    setting(mut v, p, "win", "Start with Windows", if narrow { "" } else { "Starts as the icon only, without a window." }) { mut v =>
+        toggle(mut v, p, "t", "Start with Windows", s.autostart != .Off, .Ask(.Autostart(s.autostart == .Off)))
+    }
+    let n = s.watch.pilots
+    let reading = if !s.watch.trouble.is_empty() { s.watch.trouble } else { "Reading logs from ${core.some_of(n, "pilot")}" }
+    setting(mut v, p, "logs", "EVE log folder", reading) { mut v =>
+        if !narrow {
+            let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(p.line), bg: .Some(p.panel) })
+            v.row("b", ui.Box { w: p.px(260.0), h: p.px(32.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+                cell(mut v, p, "t", s.watch.folder, .Fill, 13.0, ui.FACE_REGULAR, p.text, false)
+            }
+        }
+        btn(mut v, p, "c", "Change", false, .Ask(.ChooseFolder))
+    }
+    setting(mut v, p, "data", "My data", if s.data_note.is_empty() { "Looks through every session for damage." } else { s.data_note }) { mut v =>
+        btn(mut v, p, "c", "Check it", false, .Ask(.CheckData))
+    }
+    let known = match s.newest { .Unknown => "", .Current => "Up to date. ", .Newer(r) => "Version ${plain_version(r.tag)} is out. " }
+    setting(mut v, p, "ver", "Version $VERSION", "${known}Thanks to the beta testers, GoonMetrics and everef.net.") { mut v => link_btn(mut v, p, "l", "Licences", .Show(.Licences)) }
+}
+
+fn licences_page(mut v: ui.View<Msg>, p: Pal) {
+    let w = v.width()
+    let narrow = p.narrow(w)
+    v.scroll("licences", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(if narrow { 16.0 } else { 28.0 }, 22.0) }) { mut v =>
+        back(mut v, p, "settings")
+        say(mut v, p, "t", "Licences", 24.0, NUM_BOLD, p.text)
+        for i in 0..NOTICES.len() { say(mut v, p, "n$i", NOTICES[i], 13.0, ui.FACE_REGULAR, p.dim) }
+    }
+}
+
+/// What the program is made of. The full texts are in the file it names.
+const NOTICES: [str; 4] = [
+    "EVE Dashboard is free under the MIT licence.",
+    "It is written in Blood. The game data comes from CCP's Static Data Export through everef.net, the prices from GoonMetrics and CCP's public ESI.",
+    "The full licence texts are in the file THIRD-PARTY-NOTICES at github.com/wolfthefallen/EVEDashboard.",
+    "EVE Online and the EVE logo are the registered trademarks of CCP hf. This program is not made or endorsed by CCP hf.",
+]

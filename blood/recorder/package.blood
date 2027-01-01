@@ -1,0 +1,15 @@
+/// Records mining by itself: follows the gamelogs, applies the session rules and writes the result down.
+Package {
+    name: "recorder"
+    version: "0.2.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "mining", source: .Path { path: "../mining" }, caps: [.Fs] },
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+    ]
+    test_deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

@@ -1,0 +1,193 @@
+/// `parity events FOLDER`: what every gamelog in the folder says, one line per file.
+/// `parity upgrade STORE`: does to a store what the app does before opening it. Only ever on a copy.
+/// `parity stats STORE`: the totals of every session, the stations and the settings.
+/// `parity ores GAMEDATA`: every ore and gas with its recipe, and every refined material.
+/// `parity import GAMEDATA ARCHIVE`: brings game data up to date from the archive. Only ever on a copy.
+/// `parity isk STORE GAMEDATA`: what every session is worth, in each price mode and at two yields.
+/// `parity report STORE GAMEDATA`: the list of sessions with each one's ores and pauses, All time, and the haul of all
+/// of them at every station's saved prices, at the store's own settings.
+/// `parity crystals GAMEDATA`: what is in the ores of the Crystals page. Fails when one is unknown, or has not the mineral
+/// its deposit is named for.
+/// `parity prices STORE`: today's prices of the minerals and one gas from both sources, for every station
+/// in the store. This one asks the real servers.
+/// `parity play FOLDER GAMEDATA SEED`: the sessions the recorder makes of a gamelog folder. With seed 0 it reads
+/// everything at once; any other seed plays the logs back live, stopping and starting the recorder at random.
+/// `parity history STORE GAMEDATA FOLDER each|merge`: builds every day of a gamelog folder that the store does not have, and with
+/// `merge` folds in the sessions of that day. Only ever on a copy.
+/// `parity export STORE FOLDER`: every eighth session as a file. `parity bring STORE FOLDER`: imports the files of a folder.
+namespace parity
+
+/// Prints one report.
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        say("usage: parity events FOLDER | stats STORE | upgrade STORE | ores GAMEDATA | import GAMEDATA ARCHIVE | isk STORE GAMEDATA | report STORE GAMEDATA | crystals GAMEDATA | prices STORE | play FOLDER GAMEDATA SEED | history STORE GAMEDATA FOLDER each,merge | export STORE FOLDER | bring STORE FOLDER")
+        return
+    }
+    let what = args[1].clone()
+    let extra = if args.len() > 2 { args[2].clone() } else { "" }
+    provide { Out } {
+        match args[0] {
+            "events" => events(what)
+            "stats" => {
+                store.ready_index(what) catch { std.sys.IoError { kind, .. } => std.Log.warn("This will be slow: ${std.text.show(kind)}") }
+                provide { sql.sqlite.Open(what, trusted: true) } { stats() catch { e => std.Log.error(std.text.show(e)) } } catch { e => std.Log.error(std.text.show(e)) }
+            }
+            "import" => {
+                provide { sql.sqlite.Open(what, trusted: true) } {
+                    let n = sde.import_archive(extra)?
+                    say("${n.categories} categories, ${n.groups} groups, ${n.types} types, ${n.materials} materials")
+                } catch {
+                    sde.BadArchive { why } => std.Log.error(why)
+                    std.sys.IoError { kind, .. } => std.Log.error(std.text.show(kind))
+                    e => std.Log.error(std.text.show(e))
+                }
+            }
+            "ores" => {
+                provide { sql.sqlite.Open(what, trusted: true) } { ores() catch { e => std.Log.error(std.text.show(e)) } } catch { e => std.Log.error(std.text.show(e)) }
+            }
+            "crystals" => crystals(what)
+            "isk" | "report" => {
+                store.ready_index(what) catch { std.sys.IoError { kind, .. } => std.Log.warn("This will be slow: ${std.text.show(kind)}") }
+                let game = core.GameData.new()
+                provide { sql.sqlite.Open(extra, trusted: true) } { game = sde.read_ores()? } catch { e => std.Log.error(std.text.show(e)) }
+                provide { sql.sqlite.Open(what, trusted: true) } { if args[0] == "isk" { isk(game)? } else { report(game)? } } catch { e => std.Log.error(std.text.show(e)) }
+            }
+            "history" => if args.len() > 4 {
+                let game = core.GameData.new()
+                provide { sql.sqlite.Open(extra, trusted: true) } { game = sde.read_ores()? } catch { e => std.Log.error(std.text.show(e)) }
+                provide { sql.sqlite.Open(what, trusted: true) } { history(game, args[3], args[4] == "merge")? } catch { e => std.Log.error(std.text.show(e)) }
+            } else { say("history needs a store, game data, a folder, and each or merge") }
+            "export" | "bring" => {
+                provide { sql.sqlite.Open(what, trusted: true) } { if args[0] == "export" { put_out(extra)? } else { bring(extra)? } } catch {
+                    store.Refused { reason } => std.Log.error(reason)
+                    std.sys.IoError { kind, .. } => std.Log.error(std.text.show(kind))
+                    e => std.Log.error(std.text.show(e))
+                }
+            }
+            "play" => {
+                let seed: Option<u64> = if args.len() > 3 { try std.num.parse_u64(args[3]) } else { .Some(0) }
+                if seed is .Some(n) { play(what, extra, n) } else { std.Log.error("The seed must be a number.") }
+            }
+            "prices" => {
+                provide { winhost.Native, winhost.WindowsWeb } {
+                    provide { sql.sqlite.Open(what, trusted: true) } { prices()? } catch { e => std.Log.error(std.text.show(e)) }
+                }
+            }
+            "upgrade" => {
+                let done = store.prepare(what, .None) catch {
+                    store.Refused { reason } => { std.Log.error(reason); return }
+                    std.sys.IoError { kind, .. } => { std.Log.error(std.text.show(kind)); return }
+                    e => { std.Log.error(std.text.show(e)); return }
+                }
+                say("backup ${done.backup}, renumbered ${done.renumbered}")
+            }
+            other => say("no report called $other")
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    // When nobody reads the output any more there is nothing left to do for this line.
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => false }
+}
+
+layer Out: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        std.sys.Stdio.eprintln(msg)
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+fn events(folder: str) needs { std.sys.Fs, std.sys.Stdio, std.Log } {
+    for c in mining.find_pilots(folder) { say("pilot ${c.id} ${c.name} ${c.log.name}") }
+    let total: u64 = 0
+    for log in mining.find_logs(folder, true) {
+        let hash = std.crypto.Sha256.new()
+        let count: u64 = 0
+        let done = try mining.read_log(log.path) { line =>
+            if mining.read_line(line, log.pilot) is .Event(e) {
+                count += 1
+                hash.update(std.bytes.of_str("${core.kind_text(e.kind)}|${core.iso(e.at)}|${e.pilot}|${e.ore}|${e.units}\n"))
+            }
+        }
+        if done is .Err(e) { std.Log.warn("${log.path}: ${std.text.show(e.kind)}") }
+        total += count
+        say("${log.name} $count ${std.enc.hex_str(hash.finish())}")
+    }
+    say("total $total")
+}
+
+/// A number's bits, so "equal" means equal to the last digit.
+fn bits(v: f64) -> str { "${v.to_bits()}" }
+
+fn ores() needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
+    let g = sde.read_ores()?
+    for p in g.all_ores() {
+        let found = if g.type_id(std.text.upper(p.name)) is .Some(id) { "$id" } else { "" }
+        say("${p.type_id} ${p.name} ${bits(p.volume)} ${p.portion} $found${std.text.join([" ${m.type_id}:${m.units}" for m in g.recipe(p.type_id)], "")}")
+    }
+    for id in g.material_ids() { say("material $id ${g.material_name(id)}") }
+}
+
+fn isk(game: core.GameData) needs { sql.Db, std.sys.Stdio, std.Log } fails { sql.Error } {
+    let as_of = core.moment(2026, 12, 31, 0, 0, 0) ?? 0
+    let all: Vec<core.SessionStats> = []
+    for id in sql.column<str>(sql"SELECT session_id FROM session ORDER BY session_id")? { all.push(store.session_stats(id, as_of)?) }
+    let modes: [(core.PriceMode, str); 3] = [(.Buy, "Buy"), (.Sell, "Sell"), (.Split, "Split")]
+    for (mode, name) in modes {
+        for percent in [90.6f64, 72.4] {
+            for i in 0..all.len() {
+                market.price_session(mut all[i], game, mode, percent)?
+                let s = all[i]
+                say("$name $percent ${s.id} ${worth_text(s.worth, s.active)}")
+                for p in s.pilots { say("  ${p.pilot.id} ${worth_text(p.worth, s.active)}") }
+            }
+        }
+    }
+}
+
+fn prices() needs { sql.Db, core.Web, std.sys.Stdio, std.Log } fails { sql.Error } {
+    for at in store.stations()? {
+        let place = market.Place { station: at.id, region_id: at.region_id }
+        for (source, name) in [(core.PriceSource.GoonMetrics, "GoonMetrics"), (core.PriceSource.Esi, "Esi")] {
+            let got = market.ask_prices(source, place, [34, 35, 36, 37, 38, 39, 40, 11399, 30375])
+            got.sort_by { a, b => a.type_id.cmp(b.type_id) }
+            for p in got { say("$name ${p.station} ${p.type_id} ${if p.buy is .Some(b) { bits(b) } else { "-" }} ${if p.sell is .Some(b) { bits(b) } else { "-" }}") }
+        }
+    }
+}
+
+fn worth_text(w: core.Worth, active: f64) -> str {
+    let list = w.refined.clone()
+    list.sort_by { a, b => a.type_id.cmp(b.type_id) }
+    let parts = std.text.join([" ${r.type_id}:${r.units}:${bits(r.isk)}" for r in list], "")
+    "${bits(w.isk)} ${bits(core.per_hour(w.isk, active))} ${bits(w.crits)} ${bits(w.crit_part())}$parts"
+}
+
+fn stats() needs { sql.Db, std.sys.Stdio, std.Log } fails { sql.Error } {
+    let as_of = core.moment(2026, 12, 31, 0, 0, 0) ?? 0
+    for id in sql.column<str>(sql"SELECT session_id FROM session ORDER BY session_id")? {
+        let s = store.session_stats(id, as_of)?
+        say("$id ${(s.active * 10_000_000.0).to_i64()} ${bits(s.mined.m3)} ${bits(s.mined.crit_m3)} ${s.mined.crits} ${bits(s.mined.crit_chance())} ${bits(core.per_second(s.mined.m3, s.active))}")
+        for p in s.pilots {
+            let last = if p.last is .Some(at) { core.iso(at) } else { "-" }
+            say("  ${p.pilot.id} ${core.role_text(p.pilot.role)} $last ${bits(p.mined.m3)} ${bits(p.mined.crit_m3)} ${p.mined.crits} ${bits(p.mined.crit_chance())} ${bits(core.per_second(p.mined.m3, s.active))}")
+        }
+        for p in s.pilots {
+            if p.ores.is_empty() { continue }
+            say("  ores${std.text.join([" ${o.type_id}:${o.units}:${o.crits}" for o in p.ores], "")}")
+        }
+    }
+    for s in store.stations()? {
+        let area = if s.region_id is .Some(id) { "$id" } else { "" }
+        say("station ${s.id} ${s.system} ${s.name} $area ${s.region_name ?? ""}")
+    }
+    let s = store.load_settings()?
+    let theme = match s.theme { .Dark => "Dark", .Light => "Light" }
+    let mode = match s.price_mode { .Buy => "Buy", .Sell => "Sell", .Split => "Split" }
+    let source = match s.price_source { .GoonMetrics => "GoonMetrics", .Esi => "Esi" }
+    say("settings $theme $mode $source ${bits(s.refining_yield)} ${s.station} ${s.idle_minutes} ${if s.sound { "True" } else { "False" }} ${s.volume} ${s.crystals}")
+}

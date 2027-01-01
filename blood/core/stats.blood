@@ -1,0 +1,117 @@
+/// What a session, or one pilot in it, has mined and what that is worth.
+namespace core
+
+/// How much of one ore was mined. `crits` is the part of `units` that came from critical successes.
+@derive(Copy, Eq)
+pub struct OreUnits {
+    pub type_id: i64
+    pub units: i64
+    pub crits: i64
+    pub m3: f64 = 0.0
+}
+
+/// How much of one refined material there is, and its worth. No price means 0 ISK.
+@derive(Eq)
+pub struct Refined {
+    pub type_id: i64
+    pub name: str
+    pub units: i64
+    pub isk: f64
+}
+
+/// What a haul is worth.
+pub struct Worth {
+    pub isk: f64 = 0.0
+    /// The part of `isk` that came from critical successes.
+    pub crits: f64 = 0.0
+    pub refined: Vec<Refined> = []
+}
+
+/// What was mined.
+@derive(Copy, Eq)
+pub struct Mined {
+    pub m3: f64 = 0.0
+    /// The part of `m3` that came from critical successes.
+    pub crit_m3: f64 = 0.0
+    pub crits: i64 = 0
+    pub ticks: i64 = 0
+}
+
+/// How often a cycle was a critical success, from 0 to 1.
+pub fn Mined.crit_chance(m: Mined) -> f64 {
+    let all = m.crits + m.ticks
+    if all > 0 { m.crits.to_f64() / all.to_f64() } else { 0.0 }
+}
+
+/// One pilot in a session. A Cyno, a Combat pilot and a Booster who mined nothing are listed with zeros.
+pub struct PilotStats {
+    pub pilot: Pilot
+    /// Their newest line that counts.
+    pub last: Option<i64> = .None
+    pub mined: Mined = Mined {}
+    pub ores: Vec<OreUnits> = []
+    pub worth: Worth = Worth {}
+}
+
+/// One session. Every rate divides by its active time, those of the pilots too.
+pub struct SessionStats {
+    pub id: str
+    /// Seconds that were not a pause.
+    pub active: f64 = 0.0
+    pub mined: Mined = Mined {}
+    pub worth: Worth = Worth {}
+    /// By pilot id.
+    pub pilots: Vec<PilotStats> = []
+}
+
+/// An amount for each second of `active`, or 0 when there was no active time.
+pub fn per_second(amount: f64, active: f64) -> f64 { if active > 0.0 { amount / active } else { 0.0 } }
+
+/// An amount for each hour of `active`, or 0 when there was no active time.
+pub fn per_hour(amount: f64, active: f64) -> f64 {
+    let hours = active / 3600.0
+    if hours > 0.0 { amount / hours } else { 0.0 }
+}
+
+/// The part of the worth that came from critical successes, from 0 to 1.
+pub fn Worth.crit_part(w: Worth) -> f64 { if w.isk > 0.0 { w.crits / w.isk } else { 0.0 } }
+
+/// Works out what every pilot's ore is worth with `value`. The session's worth is the sum of the
+/// pilots', never a fresh calculation on its total: refining rounds down for each pilot.
+pub fn SessionStats.price(mut s: SessionStats, value: [OreUnits] -> Worth from { value }) {
+    let all = Worth {}
+    for i in 0..s.pilots.len() {
+        if s.pilots[i].ores.is_empty() { continue }
+        let w = value(s.pilots[i].ores)
+        sort_refined(mut w.refined)
+        all.isk += w.isk
+        all.crits += w.crits
+        s.pilots[i].worth = move w
+    }
+    all.refined = sum_refined(s.pilots.map { p => p.worth.refined.clone() })
+    s.worth = move all
+}
+
+/// Adds up the refined materials of several pilots or sessions, the largest amount first.
+pub fn sum_refined(lists: [Vec<Refined>]) -> Vec<Refined> {
+    let out: Vec<Refined> = []
+    let at: Map<i64, u64> = Map.new()
+    for list in lists {
+        for r in list {
+            if at.lookup(r.type_id) is .Some(i) {
+                out[i].units += r.units
+                out[i].isk += r.isk
+            } else {
+                at.insert(r.type_id, out.len())
+                out.push(r.clone())
+            }
+        }
+    }
+    sort_refined(mut out)
+    move out
+}
+
+/// The largest amount first; the type id decides between equals.
+fn sort_refined(mut list: Vec<Refined>) {
+    list.sort_by { a, b => if a.units != b.units { b.units.cmp(a.units) } else { a.type_id.cmp(b.type_id) } }
+}

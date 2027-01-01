@@ -1,0 +1,223 @@
+/// The `setting` table: the user's choices, with the keys, defaults and limits of version 0.1. Rows this app
+/// does not know are never touched, so going back to version 0.1 finds them as they were.
+namespace store
+
+/// One stored value, or nothing when the row is not there.
+pub fn read_setting(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT value FROM setting WHERE key = $key".scalar_opt<str>()?
+}
+
+/// Stores one value, replacing the old one.
+pub fn write_setting(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO setting (key, value) VALUES ($key, $value) ON CONFLICT (key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+/// How the windows look.
+@derive(Copy, Eq)
+pub enum Theme { Dark, Light }
+
+/// The lowest refining yield that can be set, in percent.
+pub const YIELD_MIN: f64 = 50.0
+/// The highest refining yield there is, in percent.
+pub const YIELD_MAX: f64 = 90.6
+/// The longest wait before mining counts as stopped, in minutes. The shortest is one.
+pub const IDLE_MAX: i64 = 60
+
+/// What the user has chosen.
+pub struct Settings {
+    pub theme: Theme = .Dark
+    pub price_mode: core.PriceMode = .Buy
+    pub price_source: core.PriceSource = .GoonMetrics
+    /// Percent.
+    pub refining_yield: f64 = YIELD_MAX
+    /// The station prices are fetched for.
+    pub station: i64 = JITA
+    /// Minutes without ore after which mining counts as stopped.
+    pub idle_minutes: i64 = 5
+    pub sound: bool = true
+    /// Percent.
+    pub volume: i64 = 65
+    /// The anomaly picked on the Crystals page.
+    pub crystals: str = "all"
+    /// Closing the window leaves the app recording behind its icon.
+    pub keep_running: bool = true
+    /// Percent.
+    pub text_size: i64 = 100
+    /// The pilot table's columns as the app wrote them, or empty for the usual ones.
+    pub columns: str = ""
+    /// The widths of the pilot table's columns the user changed, as the app wrote them, or empty.
+    pub widths: str = ""
+    /// The user was told once that the app goes on behind its icon.
+    pub icon_told: bool = false
+    /// The user was asked once whether the app should start with Windows.
+    pub autostart_asked: bool = false
+}
+
+/// The smallest text size that can be set, in percent.
+pub const TEXT_MIN: i64 = 80
+/// The largest text size that can be set, in percent.
+pub const TEXT_MAX: i64 = 150
+
+/// One choice the user makes.
+@derive(Eq)
+pub enum Change {
+    Theme(Theme)
+    PriceMode(core.PriceMode)
+    PriceSource(core.PriceSource)
+    RefiningYield(f64)
+    Station(i64)
+    IdleMinutes(i64)
+    Sound(bool)
+    Volume(i64)
+    Crystals(str)
+    KeepRunning(bool)
+    TextSize(i64)
+    Columns(str)
+    Widths(str)
+    IconTold
+    AutostartAsked
+}
+
+/// Reads every setting. A value that makes no sense is a warning and gives the default.
+pub fn load_settings() -> Settings needs { sql.Db, std.Log } fails { sql.Error } {
+    let s = Settings {}
+    match read_setting("theme")? ?? "dark" {
+        "dark" => ()
+        "light" => s.theme = .Light
+        other => odd("theme", other)
+    }
+    match read_setting("price_mode")? ?? "buy" {
+        "buy" => ()
+        "sell" => s.price_mode = .Sell
+        "split" => s.price_mode = .Split
+        other => odd("price_mode", other)
+    }
+    match read_setting("price_source")? ?? "goonmetrics" {
+        "goonmetrics" => ()
+        "esi" => s.price_source = .Esi
+        other => odd("price_source", other)
+    }
+    s.sound = yes_or_no("auto_pause_sound_enabled", s.sound)?
+    s.keep_running = yes_or_no("keep_running_when_closed", s.keep_running)?
+    s.icon_told = yes_or_no("background_note_shown", s.icon_told)?
+    s.autostart_asked = yes_or_no("start_with_windows_asked", s.autostart_asked)?
+    if read_setting("refining_yield_percent")? is .Some(text) {
+        match try std.num.parse_f64(std.text.trim(text)) {
+            .Ok(v) => if v == v { s.refining_yield = within_f64("refining_yield_percent", v, YIELD_MIN, YIELD_MAX) } else { odd("refining_yield_percent", text) }
+            .Err(_) => odd("refining_yield_percent", text)
+        }
+    }
+    s.idle_minutes = whole_number("auto_pause_idle_minutes", s.idle_minutes, 1, IDLE_MAX)?
+    s.volume = whole_number("auto_pause_sound_volume", s.volume, 0, 100)?
+    s.text_size = whole_number("ui_text_scale", s.text_size, TEXT_MIN, TEXT_MAX)?
+    s.columns = read_setting("pilot_table_columns")? ?? ""
+    s.widths = read_setting("pilot_table_widths")? ?? ""
+    let station = whole_number("selected_station_id", JITA, 0, 9_223_372_036_854_775_807)?
+    if station == JITA || station_of(station)? is .Some(_) {
+        s.station = station
+    } else {
+        std.Log.warn("The selected station $station is not in the list of stations. Jita is used.")
+    }
+    s.crystals = read_setting("crystal_diagram_selected_anomaly")? ?? "all"
+    move s
+}
+
+/// A choice as it is stored. `was` is what was asked for when that is outside the limits, or empty.
+pub struct SettingRow { pub key: str, pub value: str, pub was: str = "" }
+
+/// Puts a choice into the settings and says how it is stored. A number outside its limits becomes the
+/// nearest allowed one.
+pub fn Settings.put(mut s: Settings, move c: Change) -> SettingRow {
+    match move c {
+        .Theme(v) => { s.theme = v; keep("theme", if v == .Light { "light" } else { "dark" }) }
+        .PriceMode(v) => { s.price_mode = v; keep("price_mode", match v { .Buy => "buy", .Sell => "sell", .Split => "split" }) }
+        .PriceSource(v) => { s.price_source = v; keep("price_source", match v { .GoonMetrics => "goonmetrics", .Esi => "esi" }) }
+        .RefiningYield(v) => {
+            s.refining_yield = if v < YIELD_MIN { YIELD_MIN } else if v > YIELD_MAX { YIELD_MAX } else { v }
+            SettingRow { key: "refining_yield_percent", value: "${s.refining_yield}", was: if s.refining_yield == v { "" } else { "$v" } }
+        }
+        .Station(v) => { s.station = v; keep("selected_station_id", "$v") }
+        .IdleMinutes(v) => { s.idle_minutes = near_limit(v, 1, IDLE_MAX); limited("auto_pause_idle_minutes", v, s.idle_minutes) }
+        .Sound(v) => { s.sound = v; keep("auto_pause_sound_enabled", flag(v)) }
+        .Volume(v) => { s.volume = near_limit(v, 0, 100); limited("auto_pause_sound_volume", v, s.volume) }
+        .Crystals(v) => { s.crystals = v.clone(); keep("crystal_diagram_selected_anomaly", v) }
+        .KeepRunning(v) => { s.keep_running = v; keep("keep_running_when_closed", flag(v)) }
+        .TextSize(v) => { s.text_size = near_limit(v, TEXT_MIN, TEXT_MAX); limited("ui_text_scale", v, s.text_size) }
+        .Columns(v) => { s.columns = v.clone(); keep("pilot_table_columns", v) }
+        .Widths(v) => { s.widths = v.clone(); keep("pilot_table_widths", v) }
+        .IconTold => { s.icon_told = true; keep("background_note_shown", flag(true)) }
+        .AutostartAsked => { s.autostart_asked = true; keep("start_with_windows_asked", flag(true)) }
+    }
+}
+
+fn keep(key: str, value: str) -> SettingRow { SettingRow { key: key.clone(), value: value.clone() } }
+
+fn flag(v: bool) -> str { if v { "true" } else { "false" } }
+
+fn near_limit(n: i64, low: i64, high: i64) -> i64 { if n < low { low } else if n > high { high } else { n } }
+
+fn limited(key: str, asked: i64, kept: i64) -> SettingRow { SettingRow { key: key.clone(), value: "$kept", was: if asked == kept { "" } else { "$asked" } } }
+
+/// Puts a choice into `s` and stores it.
+pub fn change_setting(mut s: Settings, move c: Change) needs { sql.Db, std.Log } fails { sql.Error } {
+    let made = s.put(move c)
+    if !made.was.is_empty() { std.Log.warn("The setting ${made.key} cannot be ${made.was}. It becomes ${made.value}.") }
+    write_setting(made.key, made.value)?
+}
+
+fn odd(key: str, value: str) needs { std.Log } {
+    std.Log.warn("The setting $key holds '$value', which means nothing. Its default is used.")
+}
+
+fn yes_or_no(key: str, default: bool) -> bool needs { sql.Db, std.Log } fails { sql.Error } {
+    match read_setting(key)? {
+        .None => default
+        .Some("true") => true
+        .Some("false") => false
+        .Some(other) => { odd(key, other); default }
+    }
+}
+
+fn whole_number(key: str, default: i64, low: i64, high: i64) -> i64 needs { sql.Db, std.Log } fails { sql.Error } {
+    let .Some(text) = read_setting(key)? else { return default }
+    let read: Option<i64> = try std.num.parse_i64(std.text.trim(text))
+    let .Some(n) = read else {
+        odd(key, text)
+        return default
+    }
+    within(key, n, low, high)
+}
+
+fn within(key: str, n: i64, low: i64, high: i64) -> i64 needs { std.Log } {
+    let kept = near_limit(n, low, high)
+    if kept != n { std.Log.warn("The setting $key cannot be $n. It becomes $kept.") }
+    kept
+}
+
+fn within_f64(key: str, n: f64, low: f64, high: f64) -> f64 needs { std.Log } {
+    let kept = if n < low { low } else if n > high { high } else { n }
+    if kept != n { std.Log.warn("The setting $key cannot be $n. It becomes $kept.") }
+    kept
+}
+
+/// Where a window was, in the shape and the 96-per-inch units version 0.1 uses.
+@derive(std.Json, Copy, Eq)
+@std.Json(rename_all: "PascalCase")
+pub struct Geometry {
+    pub width: f64
+    pub height: f64
+    pub left: f64
+    pub top: f64
+    pub is_maximized: bool = false
+}
+
+/// A window's saved place, or nothing. Text that is no place is a warning.
+pub fn load_place(key: str) -> Option<Geometry> needs { sql.Db, std.Log } fails { sql.Error } {
+    let .Some(text) = read_setting(key)? else { return .None }
+    let made = try std.json.decode<Geometry>(text)
+    if made is .Err(_) { odd(key, text) }
+    made.ok()
+}
+
+/// Remembers a window's place.
+pub fn save_place(key: str, g: Geometry) needs { sql.Db } fails { sql.Error } { write_setting(key, std.json.encode(g))? }

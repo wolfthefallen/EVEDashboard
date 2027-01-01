@@ -1,0 +1,28 @@
+namespace core
+
+fn fed(mut s: LineSplitter, bytes: [u8]) -> str {
+    let out = ""
+    s.feed(bytes) { line => out.push("[${std.text.from_utf8_lossy(line)}]") }
+    out
+}
+
+test "whole lines come out without their line ends" {
+    let s = LineSplitter.new()
+    assert fed(mut s, b"a\r\nb\n\n") == "[a][b][]"
+    assert s.waiting() == 0
+}
+
+test "a line written in two halves is seen once, complete" {
+    let s = LineSplitter.new()
+    assert fed(mut s, b"one\ntw") == "[one]"
+    assert s.waiting() == 2
+    assert fed(mut s, b"o\r") == ""
+    assert fed(mut s, b"\nthree\n") == "[two][three]"
+}
+
+test "a character split across two reads survives" {
+    let whole = std.bytes.of_str("m³\n")
+    let s = LineSplitter.new()
+    assert fed(mut s, whole[0..2]) == ""
+    assert fed(mut s, whole[2..whole.len()]) == "[m³]"
+}

@@ -1,0 +1,78 @@
+namespace sde
+
+/// Veldspar and a compressed kind of it, one gas, two minerals and something that is none of these.
+fn sample() needs { sql.Db } fails { sql.Error } {
+    ensure_schema()?
+    sql.exec_script("""
+        INSERT INTO categories VALUES (25, 'Asteroid'), (2, 'Celestial'), (4, 'Material');
+        INSERT INTO groups VALUES (462, 25, 'Veldspar'), (711, 2, 'Harvestable Cloud'), (18, 4, 'Mineral');
+        INSERT INTO types VALUES (1230, 462, 'Veldspar', 0.1, 100, 1, NULL), (62516, 462, 'Compressed Veldspar', 0.001, 100, 1, NULL),
+            (30370, 711, 'Fullerite-C50', 1.0, 1, 0, NULL), (34, 18, 'Tritanium', 0.01, 1, 0, 22), (35, 18, 'Pyerite', 0.01, 1, 0, NULL);
+        INSERT INTO type_materials VALUES (1230, 35, 7), (1230, 34, 400), (62516, 34, 400);
+        """)?
+}
+
+test "ores, gases and recipes are read, other things are not" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sample()?
+        let g = read_ores()?
+        assert std.text.join([p.name.clone() for p in g.all_ores()], ", ") == "Veldspar, Fullerite-C50, Compressed Veldspar"
+        assert g.ore(1230) == .Some(core.Product { type_id: 1230, name: "Veldspar", volume: 0.1, portion: 100 })
+        assert g.type_id("tritanium") is .None && g.ore(34) is .None
+        let recipe = g.recipe(1230)
+        assert recipe.len() == 2 && recipe[0].type_id == 34 && recipe[0].units == 400 && recipe[1].units == 7
+        assert g.recipe(30370).is_empty()
+        assert g.material_ids().len() == 2 && g.material_name(35) == "Pyerite"
+    }
+}
+
+test "any item is found by name, whatever its letter case or the space around it" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sample()?
+        assert find_type("  tRITANIUM ")? == .Some(34)
+        assert find_type("Tritan")? is .None && find_type("  ")? is .None
+    }
+}
+
+test "the data says when it was built, or that is a warning" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        ensure_schema()?
+        assert build_time()? is .None
+        let _ = sql"INSERT INTO meta (id, build_time) VALUES (1, '2026-12-17T11:05:42+00:00')".exec()?
+        assert build_time()? == core.moment(2026, 12, 17, 11, 5, 42)
+        assert core.LogKept.lines().len() == 1
+        let _ = sql"UPDATE meta SET build_time = 'soon'".exec()?
+        assert build_time()? is .None && core.LogKept.lines().len() == 2
+    }
+}
+
+test "older game data gets the columns it lacks and keeps its rows" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), build_time TEXT NOT NULL, esi_sha256 TEXT, sde_sha256 TEXT, hoboleaks_sha256 TEXT)".exec()?
+        let _ = sql"INSERT INTO meta (id, build_time) VALUES (1, 'then')".exec()?
+        ensure_schema()?
+        ensure_schema()?
+        assert sql"SELECT build_time FROM meta WHERE etag IS NULL AND last_modified IS NULL".scalar<str>()? == "then"
+        assert sql"SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'".scalar<i64>()? == 5
+    }
+}
+
+test "game data refuses rows that point nowhere" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        sample()?
+        let no_group = try sql"INSERT INTO types VALUES (1, 999, 'X', 1.0, 1, 0, NULL)".exec()
+        assert no_group is .Err(.ForeignKeyViolation)
+        let odd_flag = try sql"INSERT INTO types VALUES (1, 18, 'X', 1.0, 1, 2, NULL)".exec()
+        assert odd_flag is .Err(_)
+    }
+}
+
+test "the shipped game data is written once and never over a newer file" {
+    provide { std.sys.MemFs, core.KeepLog } {
+        assert ensure_file("data/sde/eve.sqlite", std.bytes.of_str("shipped"))?
+        assert std.sys.Fs.read_text("data/sde/eve.sqlite")? == "shipped"
+        std.sys.Fs.write("data/sde/eve.sqlite", std.bytes.of_str("newer"))?
+        assert !ensure_file("data/sde/eve.sqlite", std.bytes.of_str("shipped"))?
+        assert std.sys.Fs.read_text("data/sde/eve.sqlite")? == "newer"
+    }
+}

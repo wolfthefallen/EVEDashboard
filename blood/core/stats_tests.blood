@@ -1,0 +1,62 @@
+namespace core
+
+fn iron(units: i64, isk: f64) -> Refined { Refined { type_id: 34, name: "Tritanium", units, isk } }
+
+fn pyerite(units: i64, isk: f64) -> Refined { Refined { type_id: 35, name: "Pyerite", units, isk } }
+
+fn listed(refined: [Refined]) -> str { std.text.join(["${r.type_id} ${r.name} ${r.units} ${r.isk}" for r in refined], ", ") }
+
+test "refined materials of several pilots add up, the largest amount first" {
+    let both = sum_refined([[iron(100, 5.0), pyerite(50, 2.5)], [iron(20, 1.0), pyerite(90, 4.5)]])
+    assert listed(both) == "35 Pyerite 140 7.0, 34 Tritanium 120 6.0"
+    let first = Refined { type_id: 34, name: "First name", units: 1, isk: 0.0 }
+    assert listed(sum_refined([[first], [iron(2, 0.0)]])) == "34 First name 3 0.0"
+    assert sum_refined([]).is_empty()
+}
+
+test "equal amounts come by type id, and a material without a price keeps its amount" {
+    assert listed(sum_refined([[pyerite(10, 0.0), iron(10, 3.0)]])) == "34 Tritanium 10 3.0, 35 Pyerite 10 0.0"
+}
+
+test "a session is worth what its pilots' ore is worth, each worked out alone" {
+    let s = SessionStats { id: "s", active: 1800.0 }
+    s.pilots.push(PilotStats { pilot: Pilot { id: 1, name: "A" }, ores: [OreUnits { type_id: 34, units: 15, crits: 5 }] })
+    s.pilots.push(PilotStats { pilot: Pilot { id: 2, name: "B" }, ores: [OreUnits { type_id: 34, units: 19, crits: 0 }] })
+    s.pilots.push(PilotStats { pilot: Pilot { id: 3, name: "C", role: .Cyno } })
+    // Refining takes whole batches of ten, so 15 and 19 give one each; 34 together would give three.
+    s.price() { ores =>
+        let w = Worth {}
+        for o in ores {
+            w.isk += (o.units / 10).to_f64() * 100.0
+            w.crits += o.crits.to_f64()
+            w.refined.push(iron(o.units / 10, 100.0))
+        }
+        w
+    }
+    assert s.worth.isk == 200.0 && s.worth.crits == 5.0
+    assert s.worth.crit_part() == 0.025
+    assert s.pilots[0].worth.isk == 100.0 && s.pilots[2].worth.isk == 0.0
+    assert listed(s.worth.refined) == "34 Tritanium 2 200.0"
+    assert per_hour(s.worth.isk, s.active) == 400.0
+}
+
+test "without time, cycles or worth every rate is zero" {
+    assert per_second(10.0, 0.0) == 0.0 && per_hour(10.0, 0.0) == 0.0
+    assert per_second(10.0, 4.0) == 2.5
+    assert Mined {}.crit_chance() == 0.0
+    assert Mined { crits: 1, ticks: 3 }.crit_chance() == 0.25
+    assert Worth {}.crit_part() == 0.0
+}
+
+test "game data finds ore in any letter case and names what it is refined into" {
+    let g = GameData.new()
+    g.add_ore(Product { type_id: 1230, name: "Veldspar", volume: 0.1, portion: 100 })
+    g.add_ore(Product { type_id: 30370, name: "Fullerite-C50", volume: 1.0, portion: 1 })
+    g.add_material(1230, Material { type_id: 34, units: 400 }, "Tritanium")
+    assert g.type_id("VELDSPAR") == .Some(1230) && g.type_id("Scordite") is .None
+    assert g.ore(30370) is .Some(gas) && gas.name == "Fullerite-C50"
+    assert g.recipe(1230).len() == 1 && g.recipe(1230)[0].units == 400
+    assert g.recipe(30370).is_empty()
+    assert g.material_name(34) == "Tritanium" && g.material_name(99) == "#99"
+    assert g.material_ids().len() == 1 && g.all_ores().len() == 2
+}

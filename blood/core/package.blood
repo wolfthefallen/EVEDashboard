@@ -1,0 +1,2 @@
+/// Pure rules and formatting. `caps: []` means the compiler refuses any file, network or clock access.
+Package { name: "core", version: "0.2.0", caps: [] }

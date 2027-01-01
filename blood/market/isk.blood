@@ -1,0 +1,72 @@
+/// What mined ore is worth once it is refined.
+namespace market
+
+/// Materials so far, in the order they turned up.
+struct Pile { units: Map<i64, i64>, order: Vec<i64> }
+
+fn Pile.new() -> Pile { Pile { units: Map.new(), order: [] } }
+
+fn Pile.add(mut p: Pile, type_id: i64, units: i64) {
+    let had = p.units.lookup(type_id)
+    if had is .None { p.order.push(type_id) }
+    let _ = p.units.insert(type_id, (had ?? 0) + units)
+}
+
+/// Refines ore, and what comes out of it, until nothing can be refined further. Only whole batches count:
+/// what is left over stays ore and is worth nothing. Something that cannot be refined counts as itself.
+fn refine(game: core.GameData, type_id: i64, units: i64, mut into: Pile) {
+    let recipe = game.recipe(type_id)
+    if recipe.is_empty() { into.add(type_id, units); return }
+    let portion = if game.ore(type_id) is .Some(p) { std.num.max(p.portion, 1) } else { 1 }
+    let batches = units / portion
+    if batches == 0 { return }
+    for m in recipe { refine(game, m.type_id, m.units * batches, mut into) }
+}
+
+/// What is left of an amount at this refining yield, from 0 to 1. Rounded down for each ore and material:
+/// adding ores up first would give other numbers than the game does.
+fn at_yield(units: i64, part: f64) -> i64 { std.f64.floor(units.to_f64() * part).to_i64() }
+
+/// The worth of one pilot's ore. A material without a price adds nothing, but its amount still shows.
+pub fn worth(ores: [core.OreUnits], game: core.GameData, book: Book, refining_yield: f64) -> core.Worth {
+    let out = core.Worth {}
+    let part = refining_yield / 100.0
+    let all = Pile.new()
+    let isk: Map<i64, f64> = Map.new()
+    for o in ores {
+        let pile = Pile.new()
+        refine(game, o.type_id, o.units, mut pile)
+        let crits = Pile.new()
+        if o.crits > 0 { refine(game, o.type_id, o.crits, mut crits) }
+        let ore_isk = 0.0
+        for t in pile.order {
+            let units = at_yield(pile.units.lookup(t) ?? 0, part)
+            if units > 0 { all.add(t, units) }
+            let .Some(price) = book.price(t) else { continue }
+            ore_isk += units.to_f64() * price
+            let _ = isk.insert(t, (isk.lookup(t) ?? 0.0) + units.to_f64() * price)
+            out.crits += at_yield(crits.units.lookup(t) ?? 0, part).to_f64() * price
+        }
+        out.isk += ore_isk
+    }
+    for t in all.order { out.refined.push(core.Refined { type_id: t, name: game.material_name(t), units: all.units.lookup(t) ?? 0, isk: isk.lookup(t) ?? 0.0 }) }
+    move out
+}
+
+/// Every material these ores are refined into.
+pub fn materials_of(ores: [i64], game: core.GameData) -> Vec<i64> {
+    let pile = Pile.new()
+    for o in ores {
+        // One batch is enough to see what comes out.
+        refine(game, o, if game.ore(o) is .Some(p) { std.num.max(p.portion, 1) } else { 1 }, mut pile)
+    }
+    move pile.order
+}
+
+/// Works out what a whole session is worth, at the prices it has kept.
+pub fn price_session(mut s: core.SessionStats, game: core.GameData, mode: core.PriceMode, refining_yield: f64) needs { sql.Db } fails { sql.Error } {
+    let mined: Vec<i64> = []
+    for p in s.pilots { for o in p.ores { if !mined.contains(o.type_id) { mined.push(o.type_id) } } }
+    let book = read_book(s.id, materials_of(mined, game), mode)?
+    s.price() { ores => worth(ores, game, book, refining_yield) }
+}

@@ -8,18 +8,6 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.cs]
-csharp_style_namespace_declarations = file_scoped:warning
-csharp_using_directive_placement = outside_namespace:warning
-csharp_prefer_simple_using_statement = true:suggestion
-dotnet_style_qualification_for_field = false:warning
-dotnet_style_qualification_for_property = false:warning
-dotnet_style_qualification_for_method = false:warning
-dotnet_style_qualification_for_event = false:warning
-
-[*.{xml,csproj,props,targets}]
-indent_size = 2
-
 [*.{json,yml,yaml}]
 indent_size = 2
 

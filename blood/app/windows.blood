@@ -1,0 +1,231 @@
+/// The windows: what stands in them, where they are, and what the main loop does for them.
+namespace evedashboard
+
+const TABS: [Tab; 5] = [Tab.Live, Tab.Sessions, Tab.Sell, Tab.Crystals, Tab.Settings]
+
+fn Tab.name(t: Tab) -> str { match t { .Live => "Live", .Sessions => "Sessions", .Sell => "Sell", .Crystals => "Crystals", .Settings => "Settings" } }
+
+fn nav(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let narrow = p.narrow(v.width())
+    let side: f32 = if narrow { 8.0 } else { 16.0 }
+    v.row("nav", ui.Box { h: p.px(46.0), gap: if narrow { 2.0 } else { 6.0 }, align: .End, pad: ui.Insets { left: side, right: side } }) { mut v =>
+        for i in 0..TABS.len() {
+            let on_it = TABS[i] == s.tab
+            if TABS[i] == .Settings && !narrow { v.space() }
+            v.col("t$i", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                let st = v.style(ui.Style {
+                    pad: ui.Insets.xy((if narrow { 8.0 } else { 12.0 }) * p.z, 10.0 * p.z), bg: .Some(ui.Color.clear())
+                    color: .Some(if on_it { p.text } else { p.dim }), hover_color: .Some(p.text)
+                    font: ui.Font.sized(14.0 * p.z, ui.FACE_SEMIBOLD)
+                })
+                v.button_styled("b", TABS[i].name(), st, .Go(TABS[i]))
+                let under = v.style(ui.Style { bg: .Some(if on_it { p.ice } else { ui.Color.clear() }) })
+                v.rect("u", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: under })
+            }
+        }
+    }
+    rule(mut v, p, "navline")
+}
+
+/// The theme and text size the user picked.
+fn State.look(s: State) -> Pal { pal(s.set.theme == .Light, s.set.text_size) }
+
+fn draw(id: Win, s: State, mut v: ui.View<Msg>) {
+    let p = s.look()
+    let root = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        if id != .Main { loose_page(id, s, mut v, p, true); return }
+        nav(s, mut v, p)
+        bars(s, mut v, p)
+        if s.tab == .Live { live(s, mut v, p) }
+        else if s.tab == .Settings { if s.store == .Open { settings(s, mut v, p) } else { no_store(s, mut v, p) } }
+        else if s.is_out(s.tab.win()) { away(s.tab, mut v, p) }
+        else { loose_page(s.tab.win(), s, mut v, p, false) }
+    }
+}
+
+/// A page that can stand in the main window or, with `own`, in one of its own.
+fn loose_page(id: Win, s: State, mut v: ui.View<Msg>, p: Pal, own: bool) {
+    match id { .Sessions => sessions(s, mut v, p, own), .Sell => sell_page(s, mut v, p, own), .Crystals => crystals_page(s, mut v, p, own), .Main => () }
+}
+
+/// Room for drawn items set aside per window. It grows when a screen needs more; setting aside eight times
+/// as much cost 130 MB of memory for nothing.
+const SCENE_NODES: u64 = 2_048
+
+fn shell(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    // Without a window nothing is drawn, and the icon needs no more than a look a second.
+    sh.every("beat", std.time.millis(if s.shown { 250 } else { 1000 }), .Beat)
+    if !s.shown { return }
+    let theme = s.look().kit
+    let min = ui.Size { w: 360.0, h: 400.0 }
+    sh.window_with(Win.Main, MAIN_TITLE, ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 1180.0, h: 760.0 }, min: .Some(min) }, theme, capacity: SCENE_NODES })
+    // Closing the main window closes them all. Recording goes on behind the icon.
+    sh.on_close(.Hide)
+    for w in s.out {
+        sh.window_with(w, w.title(), ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: 980.0, h: 700.0 }, min: .Some(min) }, theme, capacity: SCENE_NODES })
+        sh.on_close(.Unpop(w))
+    }
+}
+
+/// Watches one window's place: puts it back when the window opens and saves it when it moves.
+struct Keeper { win: Win, saved: Option<store.Geometry>, last: Option<winhost.Place> = .None, open: bool = false }
+
+fn scale() -> f64 needs { winhost.Native } {
+    let dpi = winhost.Native.system_dpi()
+    if dpi > 0 { dpi.to_f64() / 96.0 } else { 1.0 }
+}
+
+fn Keeper.look(mut k: Keeper, orders: std.sync.Channel<Order>) needs { winhost.Native } {
+    let now = winhost.place(k.win.title())
+    let .Some(at) = now else { k.open = false; return }
+    let f = scale()
+    if !k.open {
+        k.open = true
+        if k.saved is .Some(g) {
+            // A place on a screen that is gone leaves the window where Windows put it.
+            let _ = winhost.restore(k.win.title(), to_pixels(g, f))
+            now = winhost.place(k.win.title())
+        }
+        k.last = now
+        return
+    }
+    if k.last is .Some(was) { if was == at { return } }
+    k.last = now
+    let g = from_pixels(at, f)
+    k.saved = .Some(g)
+    let _ = orders.send(.Place(SavedPlace { win: k.win, at: g }))
+}
+
+fn to_pixels(g: store.Geometry, f: f64) -> winhost.Place {
+    winhost.Place { x: near(g.left * f), y: near(g.top * f), w: near(g.width * f), h: near(g.height * f), maximised: g.is_maximized }
+}
+
+fn from_pixels(p: winhost.Place, f: f64) -> store.Geometry {
+    store.Geometry { width: p.w.to_f64() / f, height: p.h.to_f64() / f, left: p.x.to_f64() / f, top: p.y.to_f64() / f, is_maximized: p.maximised }
+}
+
+/// Nearest whole pixel; screens left of the main one have negative places.
+fn near(x: f64) -> i32 {
+    if x > 100_000.0 || x < -100_000.0 { return 0 }
+    if x < 0.0 { (x - 0.5).to_i32() } else { (x + 0.5).to_i32() }
+}
+
+/// Carries out what the screens asked for since the last turn.
+fn serve(mut s: State, at: Start, orders: std.sync.Channel<Order>, hauls: std.sync.Channel<HaulAsk>) needs { winhost.Native } {
+    if s.typed.settle_at > 0 && s.now >= s.typed.settle_at { s.settle() }
+    if s.want_session is .Some(id) { let _ = orders.send(.Open(id.clone())) }
+    s.want_session = .None
+    if move std.mem.replace(mut s.haul_ask, .None) is .Some(a) { let _ = hauls.send(move a) }
+    for c in std.mem.replace(mut s.changes, []) { let _ = orders.send(.Change(c.clone())) }
+    for o in move std.mem.replace(mut s.sends, []) { let _ = orders.send(move o) }
+    if s.hear_at > 0 && s.now >= s.hear_at {
+        s.hear_at = 0
+        if !winhost.play(.MiningDetected, s.set.volume.to_u64()) { s.note("Windows could not play the sound.") }
+    }
+    for w in std.mem.replace(mut s.wants, []) { serve_one(mut s, w, at, orders) }
+}
+
+/// The window the Sessions page is in.
+fn State.owner(s: State) -> str { if s.is_out(.Sessions) { Win.title(.Sessions) } else { MAIN_TITLE } }
+
+/// A session's name as a file name. Windows does not take every character.
+fn file_name(name: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(name) { out.push(if c < ' ' || std.bytes.find(b"<>:\"/\\|?*", 0, 9, [c]) < 9 { '-' } else { c }) }
+    "${std.text.from_utf8_lossy(out)}.json"
+}
+
+fn State.note(mut s: State, text: str) { s.put_bar(Bar { kind: .Note, text: text.clone() }) }
+
+fn serve_one(mut s: State, w: Want, at: Start, orders: std.sync.Channel<Order>) needs { winhost.Native } {
+    match w {
+        .CopyStore => { let _ = orders.send(.CopyFrom(at.old.clone())) }
+        .Retry => { s.store = .Looking; let _ = orders.send(.Retry) }
+        .StartFresh => { let _ = orders.send(.StartFresh) }
+        .LookAgain => { let _ = orders.send(.LookAgain) }
+        .CheckData => { s.data_note = "Checking"; let _ = orders.send(.CheckData) }
+        .ChooseFolder => if winhost.pick(.Folder, winhost.Dialog { owner: MAIN_TITLE, title: "Choose EVE's Gamelogs folder" }) is .Some(f) { let _ = orders.send(.UseFolder(f)) }
+        .ShowLog => if !winhost.show_outside(std.path.join(at.dir, "logs")) { s.note("Windows could not open ${shown_path(std.path.join(at.dir, "logs"))}.") }
+        .GetUpdate => {
+            let url = if s.newest is .Newer(r) { r.url.clone() } else { "" }
+            if !url.starts_with(RELEASES) || !winhost.show_outside(url) { s.note("The page could not be opened. It is $RELEASES.") }
+        }
+        .Import => if winhost.pick(.OpenFile, winhost.Dialog { owner: s.owner(), title: "Import a session", ext: "json" }) is .Some(f) { let _ = orders.send(.Work(.Import(f))) }
+        .Export => {
+            let id = s.open.id.clone()
+            if winhost.pick(.SaveFile, winhost.Dialog { owner: s.owner(), title: "Export ${s.open.name}", ext: "json", name: file_name(s.open.name) }) is .Some(f) { let _ = orders.send(.Work(.Export { id, path: f })) }
+        }
+        .Paste => s.paste(winhost.clipboard_text())
+        .Front(which) => { let _ = winhost.bring_forward(which.title()) }
+        .TellIcon => winhost.say("EVE Dashboard is still recording", "Click the icon beside the clock to open it again. Right-click it to quit.")
+        .Autostart(yes) => {
+            if !winhost.set_autostart(yes) { s.note("Windows did not accept that.") }
+            s.autostart = winhost.autostart()
+            s.choose(.AutostartAsked)
+        }
+    }
+}
+
+/// The windows and their graphics are gone a moment after closing; only then is there much to give back.
+const TRIM_AFTER_MS: i64 = 2_000
+
+fn run_windows(at: Start, orders: std.sync.Channel<Order>, hauls: std.sync.Channel<HaulAsk>, news: std.sync.Channel<News>, places: std.sync.Channel<Places>) needs { std.sys.Clock, winhost.Native, ui.WindowHost } {
+    // The store answers within milliseconds. If it does not, the windows open in their usual place.
+    let first = places.recv_timeout(1_000_000_000).ok() ?? Places {}
+    let keepers: Vec<Keeper> = []
+    for w in [Win.Main, Win.Sessions, Win.Sell, Win.Crystals] { let i = keepers.len(); keepers.push(Keeper { win: w, saved: if i < first.at.len() { first.at[i] } else { .None } }) }
+    let s = State { shown: !at.background, set: first.settings.clone(), now: wall_ms(), autostart: winhost.autostart() }
+    // The exe was moved: Windows must start it from where it is now. A test leaves that alone.
+    if s.autostart == .Elsewhere && at.usual && winhost.set_autostart(true) { s.autostart = .On }
+    if !winhost.show_icon("EVE Dashboard", at.dir) { s.note("Windows did not show the icon beside the clock.") }
+    let was_shown = s.shown
+    let was_tab = s.tab
+    let tip = ""
+    let trim_at: i64 = 0
+    let r = ui.app.Runner<Win, Msg>.open()
+    // The program ends when the user quits, not when its last window closes.
+    r.set_quit_policy(.Explicit)
+    r.font(NUM, "Bahnschrift", 0u8)
+    r.font(NUM_BOLD, "Bahnschrift", 2u8)
+    while r.next(mut s, shell, draw, on) {
+        s.now = wall_ms()
+        match winhost.icon_asked() {
+            .Open => if s.shown { let _ = winhost.bring_forward(MAIN_TITLE) } else { s.shown = true; r.wake_now() }
+            .Quit => s.quit = true
+            .Nothing => ()
+        }
+        if s.quit { r.request_quit() }
+        if s.shown != was_shown {
+            was_shown = s.shown
+            let _ = orders.send(.Shown(s.shown))
+            trim_at = if s.shown { 0 } else { s.now + TRIM_AFTER_MS }
+        }
+        if s.trim { s.trim = false; trim_at = s.now + TRIM_AFTER_MS }
+        if trim_at > 0 && s.now >= trim_at { trim_at = 0; winhost.give_back_memory() }
+        if s.tab != was_tab {
+            was_tab = s.tab
+            // It may have been switched off in Task Manager since.
+            if s.tab == .Settings { s.autostart = winhost.autostart() }
+        }
+        let fresh: Vec<News> = []
+        if news.drain(mut fresh) > 0 {
+            for n in move fresh { take(mut s, move n) }
+            s.add_up()
+            r.invalidate_all()
+        }
+        if s.watch.line() != tip {
+            tip = s.watch.line()
+            winhost.set_tip("EVE Dashboard - $tip")
+        }
+        serve(mut s, at, orders, hauls)
+        if s.desk.follow || s.desk.top {
+            reveal(mut r, if s.is_out(.Sessions) { .Sessions } else { .Main }, if s.desk.follow { s.desk.at.clone() } else { "" })
+            s.desk.follow = false
+            s.desk.top = false
+        }
+        for i in 0..keepers.len() { keepers[i].look(orders) }
+    }
+    winhost.remove_icon()
+    r.close()
+}

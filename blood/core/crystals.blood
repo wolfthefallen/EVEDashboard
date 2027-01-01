@@ -1,0 +1,79 @@
+/// Which mining crystal each ore needs, and which ores the large deposits hold.
+namespace core
+
+/// The kinds of asteroid mining crystal.
+@derive(Copy, Eq)
+pub enum Crystal { Simple, Coherent, Variegated, Complex }
+
+/// Every kind, from the commonest ores to the rarest.
+pub const CRYSTALS: [Crystal; 4] = [Crystal.Simple, Crystal.Coherent, Crystal.Variegated, Crystal.Complex]
+
+/// The kind's name as the game writes it.
+pub fn Crystal.name(c: Crystal) -> str { match c { .Simple => "Simple", .Coherent => "Coherent", .Variegated => "Variegated", .Complex => "Complex" } }
+
+/// A deposit that shows up in sovereign space, named after its main ore. `gives` is the mineral it is for.
+pub struct Deposit { pub id: str, pub name: str, pub gives: str }
+
+/// "All ores", then the deposits. The ids are what the setting stores.
+pub const DEPOSITS: [Deposit; 8] = [
+    Deposit { id: "all", name: "All ores", gives: "" },
+    Deposit { id: "griemeer", name: "Griemeer", gives: "Isogen" },
+    Deposit { id: "veldspar", name: "Veldspar", gives: "Tritanium" },
+    Deposit { id: "kylixium", name: "Kylixium", gives: "Mexallon" },
+    Deposit { id: "hezorime", name: "Hezorime", gives: "Zydrine" },
+    Deposit { id: "ueganite", name: "Ueganite", gives: "Megacyte" },
+    Deposit { id: "nocxite", name: "Nocxite", gives: "Nocxium" },
+    Deposit { id: "mordunium", name: "Mordunium", gives: "Pyerite" },
+]
+
+/// An ore and the crystal it needs. `sites` are the deposits it is in, as digits into `DEPOSITS`.
+pub struct Rock { pub name: str, pub crystal: Crystal, pub sites: str }
+
+/// Every ore of the deposits, by crystal and then by name.
+pub const ROCKS: [Rock; 21] = [
+    Rock { name: "Mordunium", crystal: Crystal.Simple, sites: "7" },
+    Rock { name: "Plagioclase", crystal: Crystal.Simple, sites: "23" },
+    Rock { name: "Pyroxeres", crystal: Crystal.Simple, sites: "7" },
+    Rock { name: "Scordite", crystal: Crystal.Simple, sites: "27" },
+    Rock { name: "Veldspar", crystal: Crystal.Simple, sites: "2" },
+    Rock { name: "Griemeer", crystal: Crystal.Coherent, sites: "1" },
+    Rock { name: "Hedbergite", crystal: Crystal.Coherent, sites: "67" },
+    Rock { name: "Jaspet", crystal: Crystal.Coherent, sites: "3" },
+    Rock { name: "Kernite", crystal: Crystal.Coherent, sites: "1" },
+    Rock { name: "Nocxite", crystal: Crystal.Coherent, sites: "6" },
+    Rock { name: "Omber", crystal: Crystal.Coherent, sites: "17" },
+    Rock { name: "Crokite", crystal: Crystal.Variegated, sites: "6" },
+    Rock { name: "Dark Ochre", crystal: Crystal.Variegated, sites: "6" },
+    Rock { name: "Gneiss", crystal: Crystal.Variegated, sites: "13" },
+    Rock { name: "Kylixium", crystal: Crystal.Variegated, sites: "3" },
+    Rock { name: "Arkonor", crystal: Crystal.Complex, sites: "5" },
+    Rock { name: "Bistot", crystal: Crystal.Complex, sites: "4" },
+    Rock { name: "Ducinium", crystal: Crystal.Complex, sites: "5" },
+    Rock { name: "Eifyrium", crystal: Crystal.Complex, sites: "4" },
+    Rock { name: "Hezorime", crystal: Crystal.Complex, sites: "4" },
+    Rock { name: "Ueganite", crystal: Crystal.Complex, sites: "5" },
+]
+
+/// The place of a stored deposit id in `DEPOSITS`. One nobody knows gives "All ores".
+pub fn deposit_index(id: str) -> u64 {
+    for i in 0..DEPOSITS.len() { if DEPOSITS[i].id == id { return i } }
+    0
+}
+
+/// The ores of a deposit that need this crystal.
+pub fn rocks_of(deposit: u64, c: Crystal) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ROCKS.len() { if ROCKS[i].crystal == c && (deposit == 0 || ROCKS[i].sites.contains("$deposit")) { out.push(ROCKS[i].name.clone()) } }
+    move out
+}
+
+/// The minerals in each of `ROCKS`, by their place in the game's list. An ore the game data does not know has none.
+pub fn minerals_of(game: GameData) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ROCKS.len() {
+        let list = if game.type_id(ROCKS[i].name) is .Some(id) { game.recipe(id) } else { [] }
+        list.sort_by { a, b => a.type_id.cmp(b.type_id) }
+        out.push(std.text.join([game.material_name(m.type_id) for m in list], ", "))
+    }
+    move out
+}

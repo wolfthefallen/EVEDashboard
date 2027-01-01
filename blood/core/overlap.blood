@@ -1,0 +1,107 @@
+/// Saved sessions that cover the same time as something about to be built.
+namespace core
+
+/// A saved session: when it ran and who was in it.
+///
+/// It owns its pilots' time from start to stop, pauses included. No other session may claim their ore
+/// from that time, or it would be counted twice.
+@derive(Eq)
+pub struct SavedSpan {
+    pub id: str
+    pub name: str
+    pub time: Span
+    pub pilots: Vec<Pilot>
+    /// It is still under way.
+    pub open: bool = false
+}
+
+/// Time of one pilot that already belongs to a saved session.
+@derive(Eq)
+pub struct Exclusion {
+    pub pilot: i64
+    pub time: Span
+    pub session: str
+}
+
+/// A saved session that shares time and at least one pilot with a window.
+@derive(Eq)
+pub struct Overlap {
+    pub session: SavedSpan
+    /// Pilots in both, lowest id first.
+    pub shared: Vec<i64>
+    /// Pilots of the session that the roster does not have.
+    pub extras: Vec<Pilot>
+}
+
+/// True when somebody with this id is in the roster.
+pub fn has_pilot(roster: [Pilot], id: i64) -> bool {
+    for p in roster { if p.id == id { return true } }
+    false
+}
+
+/// The sessions that touch `window` and share a pilot with `roster`, earliest first. Touching at one
+/// end is enough.
+pub fn overlaps(roster: [Pilot], sessions: [SavedSpan], window: Span) -> Vec<Overlap> {
+    let out: Vec<Overlap> = []
+    for s in sessions {
+        if s.time.start > window.stop || s.time.stop < window.start { continue }
+        let shared: Vec<i64> = []
+        let extras: Vec<Pilot> = []
+        for p in s.pilots {
+            if !has_pilot(roster, p.id) {
+                extras.push(p.clone())
+            } else if !shared.contains(p.id) {
+                shared.push(p.id)
+            }
+        }
+        if shared.len() == 0 { continue }
+        shared.sort_by { a, b => a.cmp(b) }
+        out.push(Overlap { session: s.clone(), shared: move shared, extras: move extras })
+    }
+    out.sort_by { a, b => a.session.time.start.cmp(b.session.time.start) }
+    move out
+}
+
+/// The roster plus everyone the overlapping sessions add. A pilot already in keeps their role; one seen
+/// twice keeps the first.
+pub fn union_roster(roster: [Pilot], found: [Overlap]) -> Vec<Pilot> {
+    let out = [p.clone() for p in roster]
+    for o in found {
+        for p in o.extras { if !has_pilot(out, p.id) { out.push(p.clone()) } }
+    }
+    move out
+}
+
+/// The time inside `window` that the declined sessions keep for themselves, by pilot, then by start.
+pub fn exclusions(roster: [Pilot], declined: [SavedSpan], window: Span) -> Vec<Exclusion> {
+    let out: Vec<Exclusion> = []
+    for s in declined {
+        let time = Span {
+            start: if s.time.start > window.start { s.time.start } else { window.start }
+            stop: if s.time.stop < window.stop { s.time.stop } else { window.stop }
+        }
+        if time.start > time.stop { continue }
+        let done: Vec<i64> = []
+        for p in s.pilots {
+            if done.contains(p.id) || !has_pilot(roster, p.id) { continue }
+            done.push(p.id)
+            out.push(Exclusion { pilot: p.id, time, session: s.id.clone() })
+        }
+    }
+    out.sort_by { a, b => if a.pilot == b.pilot { a.time.start.cmp(b.time.start) } else { a.pilot.cmp(b.pilot) } }
+    move out
+}
+
+/// The role each pilot had in the last session they were in. Two sessions that began together are told
+/// apart by id, so the answer never depends on the order they come in.
+pub fn last_roles(sessions: [SavedSpan]) -> Map<i64, Role> {
+    let order: Vec<u64> = [i for i in 0..sessions.len()]
+    order.sort_by { a, b =>
+        let x = sessions[a]
+        let y = sessions[b]
+        if x.time.start == y.time.start { std.text.cmp(x.id, y.id) } else { x.time.start.cmp(y.time.start) }
+    }
+    let out: Map<i64, Role> = Map.new()
+    for i in order { for p in sessions[i].pilots { out.insert(p.id, p.role) } }
+    move out
+}

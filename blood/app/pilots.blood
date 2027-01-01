@@ -1,0 +1,139 @@
+/// The pilot table: one row for each pilot, with the columns the user chose.
+namespace evedashboard
+
+const COL_GAP: f32 = 14.0
+/// Left of the names.
+const EDGE: f32 = 10.0
+/// The dot before a name, and the gap after it.
+const DOT: f32 = 7.0
+const DOT_GAP: f32 = 10.0
+const NAME_SIZE: f32 = 14.0
+/// One press of an arrow key on a column's edge.
+const WIDTH_STEP: f32 = 8.0
+
+/// A pilot who mined, but not for as long as it takes to pause a session.
+fn is_idle(d: Detail, q: core.PilotStats, idle_minutes: i64, now: i64) -> bool {
+    d.runs && q.last is .Some(at) && now - at > idle_minutes * core.MINUTE_MS
+}
+
+fn last_ore(q: core.PilotStats, idle: bool, now: i64) -> str {
+    let .Some(at) = q.last else { return "" }
+    let secs = if now > at { ((now - at) / 1000).to_u64() } else { 0 }
+    if !idle { return core.ago(secs) }
+    if secs < 3600 { "Idle ${secs / 60}m ${secs % 60}s" } else { "Idle ${core.dur(secs)}" }
+}
+
+/// What stands in a column, except the drawn one.
+fn figure_of(c: Col, q: core.PilotStats, secs: f64, idle: bool, now: i64) -> str {
+    if q.last is .None { return "" }
+    match c {
+        .Trend => ""
+        .Rate => core.amount(core.per_second(q.mined.m3, secs))
+        .IskHour => core.glance(core.per_hour(q.worth.isk, secs))
+        .Earned => core.glance(q.worth.isk)
+        .CritChance => "${core.one_dec(q.mined.crit_chance() * 100.0)}%"
+        .LastOre => last_ore(q, idle, now)
+        .Total => core.glance(q.mined.m3)
+        .CritTotal => core.glance(q.mined.crit_m3)
+        .Crits => "${q.mined.crits}"
+        .CritIsk => "${core.one_dec(q.worth.crit_part() * 100.0)}%"
+    }
+}
+
+/// A pilot's last half hour, as high as their own best minute.
+fn spark(mut v: ui.View<Msg>, line: [f64], w: f32, h: f32, ink: ui.Color) {
+    let top: f64 = 0.001
+    for x in line { if x > top { top = x } }
+    v.canvas("s", ui.Size { w, h }) { mut c, _ =>
+        if line.len() < 2 { return }
+        let step = w / (line.len() - 1).to_f32()
+        for i in 0..line.len() - 1 {
+            let a = ui.canvas.Pt.new(step * i.to_f32(), h - 2.0 - (line[i] / top).to_f32() * (h - 4.0))
+            let b = ui.canvas.Pt.new(step * (i + 1).to_f32(), h - 2.0 - (line[i + 1] / top).to_f32() * (h - 4.0))
+            c.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+/// What the longest name takes, with its dot and role.
+fn longest_name(mut v: ui.View<Msg>, d: Detail, p: Pal) -> f32 {
+    let most: f32 = 0.0
+    for q in d.stats.pilots {
+        let w = v.measure_text(q.pilot.name, ui.Font.sized(NAME_SIZE * p.z, ui.FACE_SEMIBOLD))
+        if q.pilot.role != .Miner { w += DOT_GAP + v.measure_text(core.role_text(q.pilot.role), ui.Font.sized(12.0 * p.z, ui.FACE_REGULAR)) }
+        if w > most { most = w }
+    }
+    // A little more, or a rounded width could cut the last letter.
+    most + DOT * p.z + DOT_GAP + 4.0
+}
+
+/// The edge after a column, to drag or to move with the arrow keys. `w` is the column's width now and `spare` how
+/// much wider it may get, both in points on the screen.
+fn edge(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, spare: f32) {
+    let most = (w + spare) / p.z
+    let st = v.style(ui.Style { radius: 3.0, hover_bg: .Some(p.hover), bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice) })
+    v.row("edge_$key", ui.Box { w: .Fixed { pt: COL_GAP }, h: p.px(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.describe_label("Width of $label")
+        v.on_drag { e => match e.kind {
+            .Start => .Some(Msg.Grip(w / p.z))
+            .Cancel => .None
+            _ => .Some(Msg.Pull(key.clone(), (e.x - e.start_x) / p.z, most))
+        } }
+        v.on_click(.Nothing)
+        v.on_key(.Left, ui.Mods {}, .Widen(key.clone(), w / p.z - WIDTH_STEP))
+        v.on_key(.Right, ui.Mods {}, .Widen(key.clone(), smaller(w / p.z + WIDTH_STEP, most)))
+        let line = v.style(ui.Style { bg: .Some(p.faint), hover_bg: .Some(p.ice), inherit_hover: true })
+        v.rect("l", ui.Box { w: .Fixed { pt: 1.0 }, h: p.px(12.0), style: line })
+    }
+}
+
+/// `room` is the width the table may have. It takes no more than it needs.
+fn pilot_table(s: State, d: Detail, mut v: ui.View<Msg>, p: Pal, room: f32, narrow: bool) {
+    let now = s.eve_now()
+    let secs = d.secs(now)
+    let long = longest_name(mut v, d, p)
+    let plan = table_plan(read_columns(s.set.columns), read_widths(s.set.widths), long, room, narrow, p)
+    let cols = plan.cols
+    let pad = ui.Insets { left: EDGE, right: COL_GAP }
+    v.col("pilots", ui.Box { w: .Fixed { pt: plan.whole }, gap: 0.0 }) { mut v =>
+        v.row("head", ui.Box { h: p.px(28.0), gap: 0.0, align: .Center, pad: ui.Insets { left: EDGE } }) { mut v =>
+            v.row("a", ui.Box { w: .Fixed { pt: plan.name }, gap: 6.0, align: .Center }) { mut v =>
+                say(mut v, p, "n", core.some_of(d.stats.pilots.len(), "pilot"), 12.0, ui.FACE_REGULAR, p.dim)
+                link_btn(mut v, p, "m", "Columns", .Show(if s.page == .Columns { .None } else { .Columns }))
+            }
+            if narrow { v.spacer("g", .Fixed { pt: COL_GAP }, p.px(1.0)) } else { edge(mut v, p, NAME_KEY, "the names", plan.name, room - plan.whole) }
+            for i in 0..cols.len() {
+                let c = cols[i]
+                cell(mut v, p, c.key(), c.head(), .Fixed { pt: plan.wide[i] }, 12.0, ui.FACE_REGULAR, p.dim, c != .Trend)
+                if narrow { v.spacer("g$i", .Fixed { pt: COL_GAP }, p.px(1.0)) } else { edge(mut v, p, c.key(), c.name(), plan.wide[i], plan.spare) }
+            }
+        }
+        for i in 0..d.stats.pilots.len() {
+            let q = d.stats.pilots[i]
+            let works = q.last is .Some(_)
+            let idle = is_idle(d, q, s.set.idle_minutes, now)
+            rule(mut v, p, "l$i")
+            let st = v.style(ui.Style { bg: .Some(if idle { ui.Color.mix_srgb(p.bg, p.warn, 0.10) } else { ui.Color.clear() }), hover_bg: .Some(p.hover) })
+            v.row("p$i", ui.Box { h: p.px(40.0), gap: COL_GAP, align: .Center, pad, style: st }) { mut v =>
+                v.row("who", ui.Box { w: .Fixed { pt: plan.name }, gap: DOT_GAP, align: .Center }) { mut v =>
+                    dot(mut v, p, "d", DOT, if idle { p.warn } else if works && d.runs { p.good } else { p.faint })
+                    cell(mut v, p, "n", q.pilot.name, .Fill, NAME_SIZE, ui.FACE_SEMIBOLD, if works { p.text } else { p.dim }, false)
+                    // Only sessions of version 0.1 have roles.
+                    if q.pilot.role != .Miner { say(mut v, p, "role", core.role_text(q.pilot.role), 12.0, ui.FACE_REGULAR, p.faint) }
+                }
+                for k in 0..cols.len() {
+                    let c = cols[k]
+                    v.row(c.key(), ui.Box { w: .Fixed { pt: plan.wide[k] }, align: .Center }) { mut v =>
+                        if c == .Trend {
+                            if works && i < d.trends.len() { spark(mut v, d.trends[i], plan.wide[k], 24.0, if idle { p.warn } else { p.ice }) }
+                        } else if c == .LastOre {
+                            cell(mut v, p, "t", figure_of(c, q, secs, idle, now), .Fill, 12.5, if idle { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if idle { p.warn } else { p.dim }, true)
+                        } else {
+                            cell(mut v, p, "t", figure_of(c, q, secs, idle, now), .Fill, 15.0, NUM, if c == .CritChance { p.dim } else { p.text }, true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

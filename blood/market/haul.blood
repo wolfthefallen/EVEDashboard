@@ -1,0 +1,42 @@
+/// Where a haul sells best.
+namespace market
+
+/// An item to sell and how many.
+@derive(Eq)
+pub struct HaulLine { pub type_id: i64, pub name: str, pub units: i64 }
+
+/// What one item of the haul brings at a station. No price means the market there has none.
+@derive(Eq)
+pub struct HaulPrice { pub line: HaulLine, pub unit: Option<f64>, pub isk: Option<f64> }
+
+/// What the whole haul brings at a station.
+pub struct HaulWorth { pub station: i64, pub isk: f64, pub unpriced: u64, pub lines: Vec<HaulPrice> }
+
+/// The haul with every item once, in the order they first came.
+pub fn merge_haul(lines: [HaulLine]) -> Vec<HaulLine> {
+    let out: Vec<HaulLine> = []
+    let at: Map<i64, u64> = Map.new()
+    for l in lines {
+        if at.lookup(l.type_id) is .Some(i) { out[i].units += l.units; continue }
+        let _ = at.insert(l.type_id, out.len())
+        out.push(l.clone())
+    }
+    move out
+}
+
+/// What a merged haul brings at one station, at that station's prices.
+pub fn value_haul(haul: [HaulLine], station: i64, prices: [core.Price], mode: core.PriceMode) -> HaulWorth {
+    let out = HaulWorth { station, isk: 0.0, unpriced: 0, lines: [] }
+    let known: Map<i64, core.Price> = Map.new()
+    for p in prices { let _ = known.insert(p.type_id, p) }
+    for l in haul {
+        let unit: Option<f64> = if known.lookup(l.type_id) is .Some(p) { core.pick_price(p.buy, p.sell, mode) } else { .None }
+        let isk: Option<f64> = if unit is .Some(u) { .Some(u * l.units.to_f64()) } else { .None }
+        if isk is .Some(v) { out.isk += v } else { out.unpriced += 1 }
+        out.lines.push(HaulPrice { line: l.clone(), unit, isk })
+    }
+    move out
+}
+
+/// The best station first.
+pub fn best_first(mut all: Vec<HaulWorth>) { all.sort_by { a, b => if b.isk > a.isk { .Greater } else if b.isk < a.isk { .Less } else { .Equal } } }

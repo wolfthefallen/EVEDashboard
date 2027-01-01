@@ -1,0 +1,28 @@
+Package {
+    name: "evedashboard"
+    version: "0.2.0"
+    entry: "evedashboard.main"
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sde", source: .Path { path: "../sde" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "market", source: .Path { path: "../market" }, caps: [.Clock] },
+        Dep { name: "mining", source: .Path { path: "../mining" }, caps: [.Fs] },
+        Dep { name: "reporting", source: .Path { path: "../reporting" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sessionio", source: .Path { path: "../sessionio" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "recorder", source: .Path { path: "../recorder" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "winhost", source: .Path { path: "../winhost" }, allow_ffi: true },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+    windows: Windows {
+        icon: "eve.ico"
+        product: "EVE Dashboard"
+        description: "EVE Dashboard"
+        company: "wolfthefallen"
+        copyright: "MIT licence"
+    }
+}

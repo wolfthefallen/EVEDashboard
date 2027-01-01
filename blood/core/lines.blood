@@ -1,0 +1,39 @@
+/// Turns the bytes of a growing file into whole lines.
+namespace core
+
+/// Keeps an unfinished last line until the rest of it arrives, so a line written in two halves is
+/// seen once and complete. The held part stays as bytes: a half may end inside a UTF-8 character.
+pub struct LineSplitter { priv held: Vec<u8> = [] }
+
+/// A splitter at the start of a file.
+pub fn LineSplitter.new() -> LineSplitter { LineSplitter {} }
+
+/// Takes the next bytes of the file and hands each line they complete to `each`, without `\n` or `\r\n`.
+pub fn LineSplitter.feed(mut s: LineSplitter, bytes: [u8], each: [u8] -> () fails E) fails E {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        if end == bytes.len() {
+            s.held.push_bytes(bytes[from..])
+            return
+        }
+        if s.held.len() == 0 {
+            each(without_cr(bytes[from..end]))?
+        } else {
+            s.held.push_bytes(bytes[from..end])
+            let line = std.mem.replace(mut s.held, [])
+            each(without_cr(line))?
+        }
+        from = end + 1
+    }
+}
+
+fn without_cr(line: [u8]) -> [u8] {
+    if line.len() > 0 && line[line.len() - 1] == '\r' { line[..line.len() - 1] } else { line }
+}
+
+/// How many bytes of an unfinished line are waiting.
+pub fn LineSplitter.waiting(s: LineSplitter) -> u64 { s.held.len() }
+
+/// Takes out the unfinished last line, for a file that will not grow any more.
+pub fn LineSplitter.rest(mut s: LineSplitter) -> Vec<u8> { std.mem.replace(mut s.held, []) }

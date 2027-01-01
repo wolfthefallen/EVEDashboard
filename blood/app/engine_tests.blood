@@ -1,0 +1,83 @@
+namespace evedashboard
+
+fn eve_moment(hour: u64, minute: u64) -> i64 { core.moment(2026, 5, 5, hour, minute, 0) ?? 0 }
+
+/// Veldspar that refines into Tritanium, one unit each.
+fn small_game() -> core.GameData {
+    let g = core.GameData.new()
+    g.add_ore(core.Product { type_id: 1230, name: "Veldspar", volume: 0.1, portion: 100 })
+    g.add_material(1230, core.Material { type_id: 34, units: 100 }, "Tritanium")
+    g
+}
+
+/// Two pilots from 10:00, a pause from 10:20 to 10:30, and then on without an end.
+fn small_session() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ('s', 'Test')".exec()?
+    for (from, to, pause) in [("10:00", "10:20", 0i64), ("10:20", "10:30", 1), ("10:30", "", 0)] {
+        let start = "2026-05-05T$from:00.000Z"
+        let stop: Option<str> = if to.is_empty() { .None } else { .Some("2026-05-05T$to:00.000Z") }
+        let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ('s', $start, $stop, $pause)".exec()?
+    }
+    for (pilot, name, units) in [(1i64, "Anna", 1000i64), (2, "Ben", 5000)] {
+        let at = "2026-05-05T10:35:00.000Z"
+        let m3 = units.to_f64() / 10.0
+        let _ = sql"INSERT INTO pilot (pilot_id, name) VALUES ($pilot, $name)".exec()?
+        let _ = sql"INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ('s', $pilot, 'Miner')".exec()?
+        let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ('s', $pilot, $at, 'Tick', 1230, $units, $m3, 'Miner')".exec()?
+    }
+}
+
+test "one session with everything a screen shows" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        store.seed_stations()?
+        small_session()?
+        market.save_prices("s", [core.Price { type_id: 34, station: store.JITA, buy: .Some(2.0) }], eve_moment(10, 0))?
+        let now = eve_moment(10, 40)
+        let d = detail("s", small_game(), store.Settings { refining_yield: 50.0 }, now)?
+        assert d.runs && d.start == eve_moment(10, 0) && d.stop == now && d.paused == 10 * core.MINUTE_MS
+        assert d.stats.active > 1799.9 && d.stats.active < 1800.1 && d.secs(now + 5_000) > 1804.9
+        // The largest haul first.
+        assert d.stats.pilots[0].pilot.name == "Ben" && d.stats.worth.isk == 6000.0
+        assert d.trends.len() == 2 && d.trends[0].len() == TREND_MINS && !d.line.is_empty()
+        assert detail("nobody", small_game(), store.Settings {}, now)?.id.is_empty()
+    }
+}
+
+test "a source without prices for a station is noticed, but not by an answer about another one" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        store.seed_stations()?
+        let e = Engine.new("", "")?
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let went = match move (try e.change(.Station(60_008_494), 0, asks)) { .Ok(_) => true, .Err(_) => false }
+        let asked = if asks.recv_timeout(1_000_000_000).ok() is .Some(a) { a.whom is .Check } else { false }
+        std.sync.Channel.release(move asks)
+        assert went && asked && e.watch.prices == .Asking
+        e.priced(Priced { whom: .Check, source: .GoonMetrics, station: store.JITA, prices: [] }, 0)
+        assert e.watch.prices == .Asking
+        e.priced(Priced { whom: .Check, source: .GoonMetrics, station: 60_008_494, prices: [] }, 0)
+        assert e.watch.prices == .Missing
+        // Items nobody sells say nothing about the source.
+        e.priced(Priced { whom: .Check, source: .GoonMetrics, station: 60_008_494, prices: [core.Price { type_id: 34, station: 60_008_494 }] }, 0)
+        e.priced(Priced { whom: .Session { id: "s", all: false }, source: .GoonMetrics, station: 60_008_494, prices: [] }, 0)
+        assert e.watch.prices == .Fine
+        let s = State { stations: store.stations()?, set: e.settings.clone(), watch: Watch { prices: .Missing } }
+        assert price_note(s) == "GoonMetrics gave no prices for Amarr. ESI may have them." && station_name(s, false).starts_with("Amarr VIII")
+    }
+}
+
+test "the check of the data says what it found" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        small_session()?
+        assert check_data()? == "Everything is fine. 1 session."
+    }
+}
+
+test "somebody who stopped is idle only while the session runs" {
+    let q = core.PilotStats { pilot: core.Pilot { id: 1, name: "Anna" }, last: .Some(0) }
+    let d = Detail { runs: true }
+    assert !is_idle(d, q, 5, 5 * core.MINUTE_MS) && is_idle(d, q, 5, 5 * core.MINUTE_MS + 1) && !is_idle(Detail {}, q, 5, core.DAY_MS)
+    assert last_ore(q, false, 4_000) == "4s ago" && last_ore(q, true, 379_000) == "Idle 6m 19s" && last_ore(q, true, 7_300_000) == "Idle 2h 1m"
+}

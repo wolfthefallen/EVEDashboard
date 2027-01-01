@@ -1,0 +1,149 @@
+/// Building sessions from old gamelogs: what the page knows and what one can do on it.
+namespace evedashboard
+
+@derive(Copy, Eq)
+enum Stage {
+    /// The app still catches up. Nothing is read before that is over.
+    Waiting
+    Reading
+    /// The days are being worked out.
+    Planning
+    Ready
+    Building
+}
+
+@derive(Copy, Eq)
+enum PastMove {
+    Open
+    Close
+    /// One session per day, or one of all days.
+    Each(bool)
+    /// Folds in what is saved from the same days.
+    Merge(bool)
+    Year(i64)
+    Month(i64)
+    /// Takes a day in or leaves it out.
+    Turn(i64)
+    /// The mouse was dragged from one day to another; `done` when it was let go.
+    Sweep { from: i64, to: i64, done: bool }
+    /// Takes in every day, or none.
+    All(bool)
+    Build
+    Stop
+}
+
+struct Past {
+    open: bool = false
+    stage: Stage = .Waiting
+    /// How far reading or building is.
+    done: u64 = 0
+    of: u64 = 0
+    days: Vec<PastDay> = []
+    /// The days not to be built.
+    left: Vec<i64> = []
+    each: bool = true
+    merge: bool = false
+    /// What the calendar shows, in a wide and in a narrow window.
+    year: i64 = 0
+    month: i64 = 0
+    sweep: Option<(i64, i64)> = .None
+    result: Option<PastResult> = .None
+}
+
+fn Past.takes(x: Past, d: PastDay) -> bool { !d.saved && !x.left.contains(d.day) }
+
+/// The days that will be built.
+fn Past.picked(x: Past) -> Vec<i64> { [d.day for d in x.days if x.takes(d)] }
+
+/// How many sessions the button makes.
+fn Past.count(x: Past) -> u64 {
+    let n = x.picked().len()
+    if x.each || n == 0 { n } else { 1 }
+}
+
+/// Leaves the days of a range out when any of them is in, and otherwise takes them in.
+fn Past.turn(mut x: Past, a: i64, b: i64) {
+    let (from, to) = if a < b { (a, b) } else { (b, a) }
+    let hit = [d.day for d in x.days if !d.saved && d.day >= from && d.day <= to]
+    let any = false
+    for d in hit { if !x.left.contains(d) { any = true } }
+    x.left = x.left.filter { d => d < from || d > to }
+    if any { for d in hit { x.left.push(d) } }
+}
+
+fn State.old_logs(mut s: State, move m: PastMove) {
+    let ready = s.past.stage == .Ready
+    match move m {
+        .Open => {
+            s.close_bar(.Older)
+            if !s.past.open {
+                s.past = Past { open: true }
+                s.sends.push(.Work(.ReadPast))
+            }
+            s.show_tab(.Sessions)
+        }
+        .Close => s.close_past()
+        .Each(yes) => s.past.each = yes
+        .Merge(yes) => if ready { s.past.merge = yes; s.plan_past() }
+        .Year(y) => s.past.year = y
+        .Month(at) => s.past.month = at
+        .Turn(day) => if ready { s.past.turn(day, day) }
+        .Sweep { from, to, done } => if ready { if done { s.past.sweep = .None; s.past.turn(from, to) } else { s.past.sweep = .Some((from, to)) } }
+        .All(yes) => if ready { s.past.left = if yes { [] } else { [d.day for d in s.past.days] } }
+        .Build => if ready && s.past.count() > 0 {
+            s.past.stage = .Building
+            s.past.done = 0
+            s.past.of = s.past.count()
+            s.past.result = .None
+            s.sends.push(.Work(.BuildPast(Picks { days: s.past.picked(), each: s.past.each, merge: s.past.merge })))
+        }
+        .Stop => s.sends.push(.Work(.StopPast))
+    }
+}
+
+fn State.plan_past(mut s: State) {
+    s.past.stage = .Planning
+    s.past.sweep = .None
+    s.sends.push(.Work(.PlanPast(s.past.merge)))
+}
+
+/// Leaves the page, unless sessions are being made at this moment. What was read takes a lot of memory.
+fn State.close_past(mut s: State) {
+    if !s.past.open || s.past.stage == .Building { return }
+    s.past = Past {}
+    s.sends.push(.Work(.ClosePast))
+    s.trim = true
+}
+
+fn State.take_past(mut s: State, move n: PastNews) {
+    // It was read for a page that is gone.
+    if !s.past.open { return }
+    match move n {
+        .Reading(done, of) => { s.past.stage = .Reading; s.past.done = done; s.past.of = of }
+        .Read => s.plan_past()
+        .Days(list) => {
+            s.past.days = move list
+            s.past.stage = .Ready
+            if s.past.year == 0 {
+                let last = if s.past.days.is_empty() { core.day_number(s.eve_now()) } else { s.past.days[s.past.days.len() - 1].day }
+                s.past.year = core.year_of(last)
+                s.past.month = core.month_at(last)
+            }
+        }
+        .Building(done, of) => { s.past.done = done; s.past.of = of }
+        .Built(r) => {
+            s.past.result = .Some(move r)
+            s.plan_past()
+            if !s.shown { s.close_past() }
+        }
+    }
+}
+
+/// What came of building, in one line.
+fn PastResult.line(r: PastResult) -> str {
+    let out = if r.made == 0 { "No session was built" } else { "Added ${core.some_of(r.made, "session")} with ${core.commas(r.rows)} lines" }
+    if r.stopped { out.push(", then you cancelled") }
+    out.push(".")
+    if !r.failed.is_empty() { out.push(" ${core.some_of(r.failed.len(), "session")} could not be built: ${r.failed[0]}") }
+    out
+}

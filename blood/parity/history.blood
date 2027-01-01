@@ -1,0 +1,37 @@
+/// Building days from old gamelogs, and sessions as files.
+namespace parity
+
+fn history(game: core.GameData, folder: str, merge: bool) needs { sql.Db, std.sys.Fs, std.sys.Stdio, std.Log } fails { sql.Error } {
+    let range = core.Span { start: 0, stop: core.moment(2026, 12, 31, 0, 0, 0) ?? 0 }
+    let logs = mining.past_logs(folder, range)
+    let ores = mining.OreNames.new(game.clone())
+    let events: Vec<core.MiningEvent> = []
+    for l in logs { mining.read_past(l, range, mut ores, mut events) }
+    events.sort_by { a, b => a.at.cmp(b.at) }
+    let saved = store.saved_spans(range.stop)?
+    let plans = core.plan_days(events, saved, core.last_roles(saved), mining.names_in(logs), range, 5 * core.MINUTE_MS, merge)
+    for s in plans.skipped { say("skip ${core.iso_day(s.day)} ${s.reason}") }
+    for d in plans.plans {
+        let b = sessionio.build(sessionio.day_request(d, events, 5), game) catch {
+            store.Refused { .. } => { say("failed ${sessionio.day_name(d)}"); continue }
+            e => fail e
+        }
+        say("built ${b.id} ${b.name} ${core.iso(b.window.start)} ${core.iso(b.window.stop)} ${b.copied} ${b.parsed} ${b.owned} ${b.unknown} ${b.strangers} ${std.text.join([a.clone() for a in b.archived], ",")}")
+    }
+}
+
+fn put_out(folder: str) needs { sql.Db, std.sys.Fs } fails { sql.Error, store.Refused, std.sys.IoError } {
+    let ids = sql.column<str>(sql"SELECT session_id FROM session ORDER BY session_id")?
+    for i in 0..ids.len() {
+        if i % 8 == 0 { std.sys.Fs.write_atomic(std.path.join(folder, "${ids[i]}.json"), std.bytes.of_str(sessionio.export_text(ids[i], "0.2.0", 0)?))? }
+    }
+}
+
+fn bring(folder: str) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { sql.Error, store.Refused, std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)? if e.name.ends_with(".json")]
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    for n in names {
+        let done = sessionio.import_text(std.sys.Fs.read(std.path.join(folder, n))?, 5 * core.MINUTE_MS)?
+        say("${done.id} ${if done.known { "True" } else { "False" }} ${done.rows}")
+    }
+}

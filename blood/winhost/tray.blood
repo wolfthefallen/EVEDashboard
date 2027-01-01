@@ -1,0 +1,38 @@
+/// The icon beside the clock. While it is there the program goes on without a window.
+namespace winhost
+
+/// What the user did with the icon.
+@derive(Copy, Eq)
+pub enum Asked { Nothing, Open, Quit }
+
+/// Puts the icon there. `folder` is where the data is kept: another start with the same folder finds this one
+/// by it. Call it, and the other calls about the icon, from the thread that runs the windows.
+pub fn show_icon(tip: str, folder: str) -> bool needs { Native } {
+    Native.tray_show(std.bytes.of_str(tip), std.bytes.of_str(folder)) == 1
+}
+
+/// Changes the line shown when the mouse is over the icon.
+pub fn set_tip(tip: str) needs { Native } { let _ = Native.tray_tip(std.bytes.of_str(tip)) }
+
+/// Shows a Windows notification from the icon. A click on it counts as `Open`.
+pub fn say(title: str, text: str) needs { Native } { let _ = Native.tray_say(std.bytes.of_str(title), std.bytes.of_str(text)) }
+
+/// What was asked of the icon since the last call. Starting the program again counts as `Open`.
+pub fn icon_asked() -> Asked needs { Native } {
+    match Native.tray_asked() { 1 => .Open, 2 => .Quit, _ => .Nothing }
+}
+
+/// Takes the icon away.
+pub fn remove_icon() needs { Native } { Native.tray_remove() }
+
+/// True when a copy with the same data is running already. Its window has then been asked to come forward.
+pub fn wake_other(folder: str) -> bool needs { Native } { Native.wake_other(std.bytes.of_str(folder)) == 1 }
+
+/// True once Windows is shutting down. It waits a few seconds for `all_saved`. Any thread may ask.
+pub fn is_shutting_down() -> bool needs { Native } { Native.tray_ending() == 1 }
+
+/// Tells Windows, if it is waiting, that it can go on shutting down.
+pub fn all_saved() needs { Native } { Native.tray_saved() }
+
+/// Hands memory back to Windows that is not needed for now. For when the last window closes.
+pub fn give_back_memory() needs { Native } { let _ = Native.trim() }

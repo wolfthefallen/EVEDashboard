@@ -1,0 +1,32 @@
+namespace core
+
+fn sp(a: i64, b: i64) -> Span { Span { start: a, stop: b } }
+
+/// The hour from 0 to 60 as `from-to`, pauses in brackets.
+fn hour(covered: [Span], active: [Span], ore: [i64]) -> str {
+    let parts: Vec<str> = []
+    for s in timeline(sp(0, 60), covered, active, ore, 5) {
+        let text = "${s.start}-${s.stop ?? 0}"
+        parts.push(if s.pause { "($text)" } else { text })
+    }
+    std.text.join(parts, " ")
+}
+
+test "with nothing mined it is one pause" { assert hour([], [], []) == "(0-60)" }
+
+test "it is paused up to the first ore and from idle after the last" { assert hour([], [], [10, 12, 14]) == "(0-10) 10-19 (19-60)" }
+
+test "a gap longer than idle is a pause that begins idle after the last ore" { assert hour([], [], [10, 12, 30]) == "(0-10) 10-17 (17-30) 30-35 (35-60)" }
+
+test "a gap of exactly idle is no pause" { assert hour([], [], [10, 15]) == "(0-10) 10-20 (20-60)" }
+
+test "the last run ends with the window" { assert hour([], [], [58]) == "(0-58) 58-60" }
+
+test "a folded-in session keeps its own runs, and the idle rule fills the gaps" {
+    // The ore at 25 lies inside that session and changes nothing.
+    assert hour([sp(20, 40)], [sp(20, 30), sp(35, 40)], [5, 25, 50]) == "(0-5) 5-10 (10-20) 20-30 (30-35) 35-40 (40-50) 50-55 (55-60)"
+}
+
+test "two sessions at the same time count their minutes once" { assert hour([sp(10, 30), sp(20, 40)], [sp(10, 30), sp(20, 40)], []) == "(0-10) 10-40 (40-60)" }
+
+test "ore outside the window is ignored" { assert hour([], [], [0 - 5, 65]) == "(0-60)" }

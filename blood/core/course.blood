@@ -1,0 +1,96 @@
+/// How a session went over time: its runs and pauses, and how fast ore came in.
+namespace core
+
+/// A run or a pause of a session. One without an end is still going.
+@derive(Copy, Eq)
+pub struct Stretch {
+    pub start: i64
+    pub stop: Option<i64> = .None
+    pub pause: bool = false
+}
+
+/// What one pilot mined in one minute. `at` is where the minute begins.
+@derive(Copy, Eq)
+pub struct MinuteOre {
+    pub pilot: i64
+    pub at: i64
+    pub m3: f64
+}
+
+/// One point of a rate over time. No rate means a pause.
+@derive(Copy, Eq)
+pub struct RatePoint {
+    /// Where on the way from the first moment to the last, from 0 to 1.
+    pub along: f64
+    pub rate: Option<f64>
+}
+
+/// Milliseconds of mining between two moments. An open run goes on until `to`.
+pub fn active_between(list: [Stretch], from: i64, to: i64) -> i64 {
+    let sum: i64 = 0
+    for s in list {
+        if s.pause { continue }
+        let a = std.num.max(s.start, from)
+        let b = std.num.min(s.stop ?? to, to)
+        if b > a { sum += b - a }
+    }
+    sum
+}
+
+/// Milliseconds of pause between two moments.
+pub fn paused_between(list: [Stretch], from: i64, to: i64) -> i64 {
+    active_between([Stretch { start: s.start, stop: s.stop, pause: !s.pause } for s in list], from, to)
+}
+
+/// Shorter sessions are drawn minute by minute; longer ones in steps that take in several mining cycles.
+const STEADY_MS: i64 = 30 * MINUTE_MS
+const STEP_MS: i64 = 3 * MINUTE_MS
+
+/// How fast ore came in from `from` to `to`, everyone together, as cubic metres for each second of mining, in
+/// at most `most` steps of equal length. A last step that has hardly begun counts with the one before it.
+pub fn rate_course(ore: [MinuteOre], list: [Stretch], from: i64, to: i64, most: u64) -> Vec<RatePoint> {
+    let out: Vec<RatePoint> = []
+    if to <= from || most == 0 { return move out }
+    let least = if to - from < STEADY_MS { MINUTE_MS } else { STEP_MS }
+    let step = std.num.max((to - from + most.to_i64() - 1) / most.to_i64(), least)
+    // Whole minutes, because that is how the ore was added up.
+    step = (step + MINUTE_MS - 1) / MINUTE_MS * MINUTE_MS
+    let base = from - ((from % MINUTE_MS) + MINUTE_MS) % MINUTE_MS
+    let n = ((to - base + step - 1) / step).to_u64()
+    let m3: Vec<f64> = Vec.filled(n, 0.0)
+    for o in ore {
+        if o.at < base || o.at >= to { continue }
+        m3[((o.at - base) / step).to_u64()] += o.m3
+    }
+    for i in 0..n {
+        let a = std.num.max(base + i.to_i64() * step, from)
+        let b = std.num.min(base + (i.to_i64() + 1) * step, to)
+        let mined = active_between(list, a, b)
+        let sum = m3[i]
+        if i > 0 && i + 1 == n && b - a < step / 2 && out[i - 1].rate is .Some(_) {
+            // Ore comes in lumps, one for each cycle, so a few seconds say nothing.
+            let before = active_between(list, a - step, a)
+            out[i - 1].rate = .Some((m3[i - 1] + sum) * 1000.0 / (before + mined).to_f64())
+            break
+        }
+        let middle = ((a + b) / 2 - from).to_f64() / (to - from).to_f64()
+        out.push(RatePoint { along: middle, rate: if mined > 0 { .Some(sum * 1000.0 / mined.to_f64()) } else { .None } })
+    }
+    move out
+}
+
+/// How a pilot's last `minutes` minutes went, up to `to`: ore of each minute and the two before it, so that
+/// cycles longer than a minute do not look like stops.
+pub fn trend(ore: [MinuteOre], pilot: i64, to: i64, minutes: u64) -> Vec<f64> {
+    let last = to - ((to % MINUTE_MS) + MINUTE_MS) % MINUTE_MS
+    let first = last - (minutes.to_i64() - 1) * MINUTE_MS
+    let out: Vec<f64> = Vec.filled(minutes, 0.0)
+    for o in ore {
+        if o.pilot != pilot { continue }
+        for later in 0..3i64 {
+            let at = o.at + later * MINUTE_MS
+            if at >= first && at <= last { out[((at - first) / MINUTE_MS).to_u64()] += o.m3 / 3.0 }
+        }
+    }
+    move out
+}

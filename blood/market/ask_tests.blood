@@ -1,0 +1,100 @@
+namespace market
+
+const JITA: Place = Place { station: 60_003_760, region_id: .Some(10_000_002) }
+const GOON_SAMPLE: str = "market/testdata/goon-jita-response.xml"
+
+fn told(prices: [core.Price]) -> str {
+    std.text.join(["${p.type_id} ${side(p.buy)} ${side(p.sell)}" for p in prices], ", ")
+}
+
+fn side(v: Option<f64>) -> str { if v is .Some(x) { "$x" } else { "-" } }
+
+fn goon(inside: str) -> str { "<goonmetrics method=\"price_data\" version=\"1.0\"><price_data>$inside</price_data></goonmetrics>" }
+
+/// What GoonMetrics' answer with this text gives.
+fn from_goon(text: str) -> str needs { std.Log } {
+    told(read_goon(std.bytes.of_str(text), JITA.station) catch {
+        BadPrices { why } => {
+            std.Log.warn(why)
+            return ""
+        }
+    })
+}
+
+test "a real answer of GoonMetrics is read" {
+    provide { std.sys.Host, core.KeepLog } {
+        let real = std.sys.Fs.read_text(GOON_SAMPLE)?
+        let got = from_goon(real)
+        assert got.starts_with("34 3.59 3.99, 35 16.53 18.1, 36 57.08 ")
+        assert core.LogKept.lines().is_empty()
+    }
+}
+
+test "GoonMetrics is asked for all items at once, by station" {
+    provide { std.sys.Host, core.KeepLog, core.SavedWeb([(GOON_URL, 200, goon(""))]) } {
+        assert ask_prices(.GoonMetrics, JITA, [34, 35, 36]).is_empty()
+        let asked = core.WebAsked.asked()
+        assert asked.len() == 1 && asked[0].contains("?station_id=60003760&type_id=34%2C35%2C36 ")
+        assert ask_prices(.GoonMetrics, JITA, []).is_empty() && ask_prices(.Esi, JITA, []).is_empty()
+        assert core.WebAsked.asked().len() == 1
+    }
+}
+
+test "a missing side is no price, not zero" {
+    provide { std.sys.Host, core.KeepLog } {
+        assert from_goon(goon("<type id=\"34\"><sell><min>2.5</min></sell></type>")) == "34 - 2.5"
+        assert from_goon(goon("<type id=\"34\"><buy><max>1.5</max></buy></type>")) == "34 1.5 -"
+        assert from_goon(goon("<type id=\"34\"><buy><listed>5</listed></buy><sell><min></min></sell></type><type id=\"35\"/>")) == "34 - -, 35 - -"
+        // The weekly movement also has numbers in it, and an item without an id is of no use.
+        assert from_goon(goon("<type><buy><max>9</max></buy></type><type id=\"36\"><all><max>7</max></all><buy><max>1</max></buy></type>")) == "36 1.0 -"
+        assert core.LogKept.lines().len() == 1
+    }
+}
+
+test "answers that are not GoonMetrics' prices give none, with one warning each" {
+    provide { std.sys.Host, core.KeepLog } {
+        let n: u64 = 0
+        for text in [goon("").replace("price_data\" v", "other\" v"), goon("").replace("1.0", "2.0"), "<html><body>Down</body></html>", "<goonmetrics method=\"price_data\" version=\"1.0\"><price_data>", "<<<", ""] {
+            assert from_goon(text) == ""
+            n += 1
+            assert core.LogKept.lines().len() == n
+        }
+        provide { core.SavedWeb([(GOON_URL, 503, "busy")]) } { assert ask_prices(.GoonMetrics, JITA, [34]).is_empty() }
+        provide { core.SavedWeb([]) } { assert ask_prices(.GoonMetrics, JITA, [34]).is_empty() }
+        assert core.LogKept.lines().len() == n + 2
+    }
+}
+
+const ORDERS: str = """
+    [
+      {"is_buy_order": false, "location_id": 60003760, "price": 5.5},
+      {"is_buy_order": false, "location_id": 60003760, "price": 5.0},
+      {"is_buy_order": true,  "location_id": 60003760, "price": 4.0},
+      {"is_buy_order": true,  "location_id": 60003760, "price": 4.2},
+      {"is_buy_order": false, "location_id": 60000001, "price": 1.0},
+      {"is_buy_order": true,  "location_id": 60000001, "price": 100.0}
+    ]
+    """
+
+test "ESI's best orders are those at the station itself" {
+    provide { std.sys.Host, core.KeepLog, core.SavedWeb([("$ESI_URL/10000002/orders/?type_id=34&", 200, ORDERS)]) } {
+        assert told(ask_prices(.Esi, JITA, [34])) == "34 4.2 5.0"
+        assert core.WebAsked.asked()[0] == "GET https://esi.evetech.net/v1/markets/10000002/orders/?type_id=34&order_type=all | EVEDashboard (+https://github.com/wolfthefallen/EVEDashboard) | "
+    }
+}
+
+test "an item ESI has no orders for is left out, and one failure does not stop the others" {
+    let elsewhere = "[{\"is_buy_order\": true, \"location_id\": 1, \"price\": 100.0}]"
+    let pages: Vec<(str, u64, str)> = [("$ESI_URL/10000002/orders/?type_id=34&", 200, "[]"), ("$ESI_URL/10000002/orders/?type_id=35&", 200, move elsewhere), ("$ESI_URL/10000002/orders/?type_id=36&", 500, "no"), ("$ESI_URL/10000002/orders/?type_id=37&", 200, "not json"), ("$ESI_URL/10000002/orders/?type_id=38&", 200, ORDERS)]
+    provide { std.sys.Host, core.KeepLog, core.SavedWeb(pages) } {
+        assert told(ask_prices(.Esi, JITA, [34, 35, 36, 37, 38])) == "38 4.2 5.0"
+        assert core.LogKept.lines().len() == 2
+    }
+}
+
+test "without a region ESI is not asked" {
+    provide { std.sys.Host, core.KeepLog, core.SavedWeb([]) } {
+        assert ask_prices(.Esi, Place { station: 1_049_588_174_021 }, [34]).is_empty()
+        assert core.WebAsked.asked().is_empty() && core.LogKept.lines().len() == 1
+    }
+}

@@ -1,0 +1,58 @@
+/// When a session made from old logs was mining and when it was paused.
+namespace core
+
+/// The runs and pauses that fill `window` from end to end.
+///
+/// Where saved sessions are folded in, `covered` is their time and `active` the runs inside it: those count
+/// as they were recorded. Everywhere else a run lasts until `idle` after its last ore. What is left is pause.
+/// Two sessions at the same time make one run, so no minute counts twice.
+pub fn timeline(window: Span, covered: [Span], active: [Span], ore: [i64], idle: i64) -> Vec<Stretch>
+    requires idle > 0 && window.start <= window.stop
+{
+    let runs = clipped(active, window)
+    for gap in between(clipped(covered, window), window) {
+        runs.append_move(move clusters([t for t in ore if gap.covers(t)], idle, .Some(gap.stop)))
+    }
+    let out: Vec<Stretch> = []
+    let mined = joined(runs)
+    for r in mined { if r.stop > r.start { out.push(Stretch { start: r.start, stop: .Some(r.stop) }) } }
+    for g in between(mined, window) { if g.stop > g.start { out.push(Stretch { start: g.start, stop: .Some(g.stop), pause: true }) } }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    move out
+}
+
+/// The parts of `list` inside `window`.
+fn clipped(list: [Span], window: Span) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for s in list {
+        let part = Span { start: std.num.max(s.start, window.start), stop: std.num.min(s.stop, window.stop) }
+        if part.start <= part.stop { out.push(part) }
+    }
+    move out
+}
+
+/// Spans that touch or overlap become one.
+fn joined(list: [Span]) -> Vec<Span> {
+    let sorted = [s for s in list]
+    sorted.sort_by { a, b => a.start.cmp(b.start) }
+    let out: Vec<Span> = []
+    for s in sorted {
+        let n = out.len()
+        if n > 0 && s.start <= out[n - 1].stop {
+            if s.stop > out[n - 1].stop { out[n - 1].stop = s.stop }
+        } else { out.push(s) }
+    }
+    move out
+}
+
+/// What `list` leaves free in `window`.
+fn between(list: [Span], window: Span) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let at = window.start
+    for s in joined(list) {
+        if s.start > at { out.push(Span { start: at, stop: s.start }) }
+        if s.stop > at { at = s.stop }
+    }
+    if window.stop > at { out.push(Span { start: at, stop: window.stop }) }
+    move out
+}

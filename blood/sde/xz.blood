@@ -1,0 +1,329 @@
+/// Unpacks an `.xz` file piece by piece. Blood's own `xz` gives the whole result at once, and the game
+/// data is 700 MB unpacked. This one keeps only the last few megabytes, and can stop early.
+///
+/// It reads one stream of blocks packed with LZMA2 alone, which is what `xz` makes. The checksum at the
+/// end is not checked, because the reader stops before it.
+namespace sde
+
+/// The archive cannot be read: it is damaged, cut short, or of a kind this reader does not know.
+@derive(Show)
+pub struct BadArchive { pub why: str }
+
+const LITERALS: u64 = 0x300
+/// Where each group of chances starts in `Lzma.probs`.
+const IS_MATCH: u64 = 0
+const IS_REP: u64 = 192
+const IS_REP0: u64 = 204
+const IS_REP1: u64 = 216
+const IS_REP2: u64 = 228
+const IS_REP0_LONG: u64 = 240
+const SLOTS: u64 = 432
+const NEAR: u64 = 688
+const ALIGN: u64 = 816
+const LENGTHS: u64 = 832
+const REP_LENGTHS: u64 = 1346
+const LITERAL: u64 = 1860
+
+const HALF: u16 = 1024
+/// The most one piece can unpack to, by the format.
+const PIECE: u64 = 2_097_152
+
+/// The state of the unpacker between two pieces.
+struct Lzma {
+    /// Unpacked bytes: at least the last `dict` of them, so that later ones can be copied from here.
+    out: Vec<u8>
+    at: u64 = 0
+    dict: u64
+    /// How much of `out` may be copied from since the last fresh start.
+    known: u64 = 0
+    probs: Vec<u16> = []
+    lc: u64 = 0
+    low_mask: u64 = 0
+    pos_mask: u64 = 0
+    state: u64 = 0
+    rep0: u64 = 0
+    rep1: u64 = 0
+    rep2: u64 = 0
+    rep3: u64 = 0
+    packed: Vec<u8> = []
+    next: u64 = 0
+    range: u64 = 0
+    code: u64 = 0
+}
+
+/// An `.xz` file being read. Close it with `Unpacker.close`.
+pub struct Unpacker { priv file: std.os.Fd, priv pos: u64, priv lzma: Lzma, priv from: u64 = 0, priv done: bool = false }
+
+/// Opens an `.xz` file.
+pub fn Unpacker.open(path: str) -> Unpacker needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let file = std.sys.Fs.open(path, .Read)?
+    let head = read_head(file) catch {
+        e => { std.sys.Fs.close_quiet(move file); fail e }
+    }
+    Unpacker { file: move file, pos: head.0, lzma: Lzma { out: Vec.filled(head.1 * 2 + PIECE, 0u8), dict: head.1 } }
+}
+
+/// Lets go of the file.
+pub fn Unpacker.close(move u: Unpacker) needs { std.sys.Fs } {
+    let Unpacker { file, pos: _, lzma: _, from: _, done: _ } = move u
+    std.sys.Fs.close_quiet(move file)
+}
+
+/// Where the packed data starts, and how far back it may refer.
+fn read_head(file: std.os.Fd) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let head = bytes_at(file, 0, 24)?
+    let magic: [u8; 6] = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]
+    if head[0..6] != magic[..] { fail BadArchive { why: "it is not an xz file" } }
+    // After the 12 bytes of the file's own header comes the block's: size, flags, sizes, one filter.
+    let size = (head[12].to_u64() + 1) * 4
+    if head[12] == 0 || head[13] & 0x3F != 0 { fail BadArchive { why: "it is empty or packed in an unknown way" } }
+    let block = bytes_at(file, 12, size)?
+    let i: u64 = 2
+    // Two optional numbers, written seven bits a byte.
+    for flag in [0x40u8, 0x80u8] {
+        if block[1] & flag == 0 { continue }
+        while i < size && block[i] >= 0x80 { i += 1 }
+        i += 1
+    }
+    if i + 3 > size || block[i] != 0x21 || block[i + 1] != 1 || block[i + 2] > 34 { fail BadArchive { why: "it is packed in an unknown way" } }
+    let bits = block[i + 2].to_u64()
+    let dict = (2 + (bits & 1)) << (bits / 2 + 11)
+    if dict > 67_108_864 { fail BadArchive { why: "it needs too much memory to unpack" } }
+    (12 + size, dict)
+}
+
+fn bytes_at(file: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let into = std.bytes.Bytes.with_capacity(len)
+    while into.len() < len {
+        if std.sys.Fs.read_at(file, at + into.len(), len - into.len(), mut into)? == 0 { fail BadArchive { why: "it ends too early" } }
+    }
+    into.into_vec()
+}
+
+/// The piece that `next` unpacked.
+pub fn Unpacker.piece(u: Unpacker) -> [u8] { u.lzma.out[u.from..u.lzma.at] }
+
+/// Unpacks the next piece, for `piece`. `false` when there is nothing left.
+pub fn Unpacker.next(mut u: Unpacker) -> bool needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    if u.done { return false }
+    let control = bytes_at(u.file, u.pos, 1)?[0].to_u64()
+    if control == 0 { u.done = true; return false }
+    let packed_as_is = control < 0x80
+    let head = bytes_at(u.file, u.pos + 1, if packed_as_is { 2 } else { 4 })?
+    if u.lzma.at + PIECE > u.lzma.out.len() { u.lzma.slide() }
+    let from = u.lzma.at
+    u.from = from
+    if packed_as_is {
+        if control > 2 { fail BadArchive { why: "it is damaged" } }
+        let size = head[0].to_u64() * 256 + head[1].to_u64() + 1
+        if control == 1 { u.lzma.known = 0 }
+        let plain = bytes_at(u.file, u.pos + 3, size)?
+        for i in 0..size { u.lzma.out[from + i] = plain[i] }
+        u.lzma.at += size
+        u.lzma.known += size
+        u.pos += 3 + size
+    } else {
+        let size = (control & 0x1F) * 65536 + head[0].to_u64() * 256 + head[1].to_u64() + 1
+        let packed = head[2].to_u64() * 256 + head[3].to_u64() + 1
+        let reset = (control >> 5) & 3
+        let start = u.pos + 5
+        if reset == 3 { u.lzma.known = 0 }
+        if reset >= 2 {
+            u.lzma.set_props(bytes_at(u.file, start, 1)?[0].to_u64())?
+            start += 1
+        }
+        if u.lzma.probs.is_empty() || packed < 5 { fail BadArchive { why: "it is damaged" } }
+        if reset >= 1 { u.lzma.fresh() }
+        u.lzma.packed = bytes_at(u.file, start, packed)?
+        u.pos = start + packed
+        if !u.lzma.unpack(size) { fail BadArchive { why: "it is damaged" } }
+    }
+    true
+}
+
+/// Moves the bytes that may still be copied from to the front.
+fn Lzma.slide(mut z: Lzma) {
+    let keep = std.num.min(z.dict, z.at)
+    let from = z.at - keep
+    std.slice.copy_within(mut z.out, 0, from, keep)
+    z.at = keep
+}
+
+fn Lzma.set_props(mut z: Lzma, props: u64) fails { BadArchive } {
+    let lc = props % 9
+    let lp = props / 9 % 5
+    let pb = props / 45
+    if pb > 4 || lc + lp > 4 { fail BadArchive { why: "it is damaged" } }
+    z.lc = lc
+    z.low_mask = (1u64 << lp) - 1
+    z.pos_mask = (1u64 << pb) - 1
+    z.probs = Vec.filled(LITERAL + (LITERALS << (lc + lp)), HALF)
+}
+
+fn Lzma.fresh(mut z: Lzma) {
+    for i in 0..z.probs.len() { z.probs[i] = HALF }
+    z.state = 0
+    z.rep0 = 0
+    z.rep1 = 0
+    z.rep2 = 0
+    z.rep3 = 0
+}
+
+/// Shifts one more packed byte in. Reading past the end gives zeros, and `unpack` notices afterwards.
+@inline
+fn Lzma.refill(mut z: Lzma) {
+    if z.range < 0x100_0000 {
+        let b: u64 = if z.next < z.packed.len() { z.packed[z.next].to_u64() } else { 0 }
+        z.next += 1
+        z.range = z.range << 8
+        z.code = ((z.code << 8) | b) & 0xFFFF_FFFF
+    }
+}
+
+/// The next yes or no, whose chance is kept at `i` and learns from the answer.
+@inline
+fn Lzma.bit(mut z: Lzma, i: u64) -> u64 {
+    let p = z.probs[i].to_u64()
+    let bound = (z.range >> 11) * p
+    let answer: u64 = 0
+    if z.code < bound {
+        z.range = bound
+        z.probs[i] = (p + ((2048 - p) >> 5)).to_u16()
+    } else {
+        z.range -= bound
+        z.code -= bound
+        z.probs[i] = (p - (p >> 5)).to_u16()
+        answer = 1
+    }
+    z.refill()
+    answer
+}
+
+/// A number of `bits` bits, the highest first.
+fn Lzma.number(mut z: Lzma, base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..bits { m = m * 2 + z.bit(base + m) }
+    m - (1u64 << bits)
+}
+
+/// A number of `bits` bits, the lowest first.
+fn Lzma.backwards(mut z: Lzma, base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    let out: u64 = 0
+    for i in 0..bits {
+        let b = z.bit(base + m)
+        m = m * 2 + b
+        out |= b << i
+    }
+    out
+}
+
+/// Bits that are as likely 0 as 1.
+fn Lzma.even(mut z: Lzma, bits: u64) -> u64 {
+    let out: u64 = 0
+    for _ in 0..bits {
+        z.range = z.range >> 1
+        let b: u64 = if z.code >= z.range { 1 } else { 0 }
+        if b == 1 { z.code -= z.range }
+        out = out * 2 + b
+        z.refill()
+    }
+    out
+}
+
+fn Lzma.length(mut z: Lzma, base: u64, place: u64) -> u64 {
+    if z.bit(base) == 0 { return 2 + z.number(base + 2 + place * 8, 3) }
+    if z.bit(base + 1) == 0 { return 10 + z.number(base + 130 + place * 8, 3) }
+    18 + z.number(base + 258, 8)
+}
+
+fn Lzma.literal(mut z: Lzma) {
+    let before: u64 = if z.known > 0 { z.out[z.at - 1].to_u64() } else { 0 }
+    let base = LITERAL + LITERALS * (((z.known & z.low_mask) << z.lc) + (before >> (8 - z.lc)))
+    let m: u64 = 1
+    if z.state >= 7 {
+        let like = z.out[z.at - z.rep0 - 1].to_u64()
+        while m < 0x100 {
+            like = like << 1
+            let hint = like & 0x100
+            let b = z.bit(base + 0x100 + hint + m)
+            m = m * 2 + b
+            if (hint >> 8) != b { break }
+        }
+    }
+    while m < 0x100 { m = m * 2 + z.bit(base + m) }
+    z.out[z.at] = (m & 0xFF).to_u8()
+    z.at += 1
+    z.known += 1
+    z.state = if z.state < 4 { 0 } else { if z.state < 10 { z.state - 3 } else { z.state - 6 } }
+}
+
+/// How far back a new copy starts.
+fn Lzma.distance(mut z: Lzma, len: u64) -> u64 {
+    let slot = z.number(SLOTS + std.num.min(len - 2, 3) * 64, 6)
+    if slot < 4 { return slot }
+    let bits = slot / 2 - 1
+    let start = (2 + (slot & 1)) << bits
+    if slot < 14 { return start + z.backwards(NEAR + start - slot, bits) }
+    let high = z.even(bits - 4) << 4
+    start + high + z.backwards(ALIGN, 4)
+}
+
+/// Takes one of the last four distances once more. `false` for the short form: one byte, same distance.
+fn Lzma.again(mut z: Lzma, place: u64) -> bool {
+    if z.bit(IS_REP0 + z.state) == 0 { return z.bit(IS_REP0_LONG + z.state * 16 + place) == 1 }
+    let d = z.rep1
+    if z.bit(IS_REP1 + z.state) == 1 {
+        d = z.rep2
+        if z.bit(IS_REP2 + z.state) == 1 {
+            d = z.rep3
+            z.rep3 = z.rep2
+        }
+        z.rep2 = z.rep1
+    }
+    z.rep1 = z.rep0
+    z.rep0 = d
+    true
+}
+
+/// Unpacks `size` bytes from `packed`. `false` when they make no sense.
+fn Lzma.unpack(mut z: Lzma, size: u64) -> bool {
+    z.range = 0xFFFF_FFFF
+    z.code = 0
+    for i in 1..5 { z.code = z.code << 8 | z.packed[i].to_u64() }
+    z.next = 5
+    let end = z.at + size
+    while z.at < end {
+        let place = z.known & z.pos_mask
+        if z.bit(IS_MATCH + z.state * 16 + place) == 0 {
+            // A literal after a copy looks at the byte it would have copied next.
+            if z.state >= 7 && z.rep0 >= z.known { return false }
+            z.literal()
+            continue
+        }
+        let len: u64 = 1
+        if z.bit(IS_REP + z.state) == 0 {
+            z.rep3 = z.rep2
+            z.rep2 = z.rep1
+            z.rep1 = z.rep0
+            len = z.length(LENGTHS, place)
+            z.rep0 = z.distance(len)
+            z.state = if z.state < 7 { 7 } else { 10 }
+        } else if z.again(place) {
+            len = z.length(REP_LENGTHS, place)
+            z.state = if z.state < 7 { 8 } else { 11 }
+        } else {
+            z.state = if z.state < 7 { 9 } else { 11 }
+        }
+        if z.rep0 >= z.known || z.at + len > end { return false }
+        z.repeat(len)
+    }
+    z.next <= z.packed.len() + 1
+}
+
+fn Lzma.repeat(mut z: Lzma, len: u64) {
+    let from = z.at - z.rep0 - 1
+    for i in 0..len { z.out[z.at + i] = z.out[from + i] }
+    z.at += len
+    z.known += len
+}

@@ -1,0 +1,215 @@
+/// The Sessions page's own state: the list, what is ticked, and what stands beside it.
+namespace evedashboard
+
+/// What stands beside the list.
+@derive(Copy, Eq)
+enum Pane { One, AllTime, Compare }
+
+@derive(Copy, Eq)
+enum Sort { Newest, Isk, Rate, Longest }
+
+/// What is asked about before it is done.
+@derive(Copy, Eq)
+enum Doubt { None, Delete, Combine }
+
+const SORTS: [Sort; 4] = [Sort.Newest, Sort.Isk, Sort.Rate, Sort.Longest]
+
+fn Sort.name(x: Sort) -> str { match x { .Newest => "Newest", .Isk => "Most ISK", .Rate => "Best ISK/h", .Longest => "Longest" } }
+
+/// What the user does on the Sessions page, besides opening one.
+@derive(Eq)
+enum Move {
+    Tick(str)
+    AllTime
+    Compare
+    Untick
+    /// Back to the list, in a narrow window.
+    List
+    Sort(Sort)
+    Archived(bool)
+    /// Only this pilot's ore and materials, or with 0 everyone's.
+    Pilot(i64)
+    /// To the next or the previous session of the list.
+    Step(bool)
+    /// Asks whether that is really wanted, does it, or lets it be.
+    Consider(Doubt)
+    Do
+}
+
+/// One line of the list. Its totals follow later than its name.
+struct SessionRow {
+    id: str, name: str, start: i64 = 0
+    /// Its start and its month as the list writes them.
+    day: str = "", month: str = "", pilots: u64 = 0
+    archived: bool = false
+    /// The session it went into, or empty.
+    into: str = ""
+    /// What a search looks through, in small letters. The ores come with the totals.
+    hay: str = "", ores: str = ""
+    ready: bool = false
+    total: reporting.Total = reporting.Total {}
+}
+
+fn SessionRow.rate(r: SessionRow) -> f64 { core.per_hour(r.total.worth.isk, r.total.secs) }
+
+struct Desk {
+    find: str = ""
+    pane: Pane = .One
+    /// In a narrow window: the pane instead of the list.
+    deep: bool = false
+    sort: Sort = .Newest
+    archived: bool = false
+    /// The ticked sessions, in the order they were ticked.
+    ticks: Vec<str> = []
+    pilot: i64 = 0
+    /// Stands in place of the pane until it is answered.
+    doubt: Doubt = .None
+    /// The session picked last. `State.open` holds it a moment later, once it has been read.
+    at: str = ""
+    /// The list has to scroll to that one.
+    follow: bool = false
+    /// The list has to go back to its top, because its order changed.
+    top: bool = false
+    /// Every session that counts, together, and how many those are.
+    all: reporting.Total = reporting.Total {}
+    count: u64 = 0
+    since: i64 = 0
+    months: Vec<reporting.Month> = []
+    /// Totals came in since `all` was added up.
+    old: bool = false
+    /// How many sessions still wait for their totals.
+    left: u64 = 0
+}
+
+fn Desk.ticked(d: Desk, id: str) -> bool { for t in d.ticks { if t == id { return true } }; false }
+
+fn State.row_of(s: State, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() { if s.sessions[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Every word of the search must appear somewhere in the session's name, date, pilots or ores.
+fn matches(row: SessionRow, words: Vec<str>) -> bool {
+    for w in words { if !row.hay.contains(w) && !row.ores.contains(w) { return false } }
+    true
+}
+
+fn words_of(find: str) -> Vec<str> { std.text.ascii_lower_str(find).split(" ").filter { w => !w.is_empty() } }
+
+/// The places in `s.sessions` of the lines to show, in the order to show them.
+fn State.shown_rows(s: State) -> Vec<u64> {
+    let words = words_of(s.desk.find)
+    let out: Vec<u64> = []
+    for i in 0..s.sessions.len() { if (s.desk.archived || !s.sessions[i].archived) && matches(s.sessions[i], words) { out.push(i) } }
+    let by = s.desk.sort
+    if by == .Newest { return move out }
+    let keys = [match by { .Isk => r.total.worth.isk, .Rate => r.rate(), _ => r.total.secs } for r in s.sessions]
+    // Equal ones stay with the newest first.
+    out.sort_by { a, b => if keys[a] > keys[b] { .Less } else if keys[a] < keys[b] { .Greater } else { a.cmp(b) } }
+    move out
+}
+
+/// The rows that are ticked, in the order they were.
+fn State.picked(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in s.desk.ticks { if s.row_of(t) is .Some(i) { out.push(i) } }
+    move out
+}
+
+fn State.wander(mut s: State, move m: Move) {
+    let doubt = s.desk.doubt
+    s.desk.doubt = .None
+    match move m {
+        .Consider(d) => s.desk.doubt = d
+        .Do => match doubt {
+            .Delete => { s.sends.push(.Work(.Delete(s.open.id.clone()))); s.desk.deep = false }
+            .Combine => { s.sends.push(.Work(.Combine([t.clone() for t in s.desk.ticks]))); s.desk.ticks = []; s.desk.pane = .One; s.desk.deep = false }
+            .None => ()
+        }
+        .Tick(id) => {
+            let had = s.desk.ticked(id)
+            if had { s.desk.ticks = s.desk.ticks.filter { t => t != id } } else { s.desk.ticks.push(id.clone()) }
+            if s.desk.ticks.len() > 1 { s.desk.pane = .Compare } else if s.desk.pane == .Compare { s.desk.pane = .One; s.desk.deep = false }
+        }
+        .AllTime => { s.desk.pane = .AllTime; s.desk.deep = true }
+        .Compare => { s.desk.pane = .Compare; s.desk.deep = true }
+        .Untick => { s.desk.ticks = []; if s.desk.pane == .Compare { s.desk.pane = .One } }
+        .List => s.desk.deep = false
+        .Sort(x) => { s.desk.sort = x; s.desk.top = true }
+        .Archived(yes) => { s.desk.archived = yes; s.desk.top = true }
+        .Pilot(id) => s.desk.pilot = if s.desk.pilot == id { 0 } else { id }
+        .Step(down) => {
+            let rows = s.shown_rows()
+            if rows.is_empty() { return }
+            let at: Option<u64> = .None
+            for i in 0..rows.len() { if s.sessions[rows[i]].id == s.desk.at { at = .Some(i) } }
+            let next = if at is .Some(i) { if down { std.num.min(i + 1, rows.len() - 1) } else if i > 0 { i - 1 } else { 0 } } else { 0 }
+            let id = s.sessions[rows[next]].id.clone()
+            s.open_session(id)
+            s.desk.follow = true
+        }
+    }
+}
+
+/// Puts one session beside the list. It is there as soon as it has been read.
+fn State.open_session(mut s: State, id: str) {
+    s.desk.pane = .One
+    s.desk.doubt = .None
+    s.desk.pilot = 0
+    s.desk.at = id.clone()
+    s.want_session = .Some(id.clone())
+}
+
+/// Without a session open, the newest is what one wants to see.
+fn State.open_newest(mut s: State) {
+    if s.tab != .Sessions && !s.is_out(.Sessions) || !s.desk.at.is_empty() { return }
+    for i in 0..s.sessions.len() { if !s.sessions[i].archived { s.open_session(s.sessions[i].id.clone()); return } }
+}
+
+/// Takes over a new list. What is known of a session stays until its totals come anew.
+fn State.take_list(mut s: State, move rows: Vec<SessionRow>, left: u64) {
+    let had: Map<str, u64> = Map.new()
+    for i in 0..s.sessions.len() { let _ = had.insert(s.sessions[i].id.clone(), i) }
+    for i in 0..rows.len() {
+        let .Some(k) = had.lookup(rows[i].id) else { continue }
+        rows[i].ready = s.sessions[k].ready
+        rows[i].ores = s.sessions[k].ores.clone()
+        rows[i].total = s.sessions[k].total.clone()
+    }
+    s.sessions = move rows
+    // Another one takes the place of a session that was deleted.
+    if !s.desk.at.is_empty() && s.row_of(s.desk.at) is .None { s.desk.at = ""; s.desk.doubt = .None; s.open = Detail {} }
+    s.desk.ticks = s.desk.ticks.filter { t => s.row_of(t) is .Some(_) }
+    if s.desk.pane == .Compare && s.desk.ticks.len() < 2 { s.desk.pane = .One }
+    s.desk.left = left
+    s.desk.old = true
+    s.open_newest()
+}
+
+fn State.take_total(mut s: State, id: str, move t: reporting.Total, ores: str) {
+    let .Some(i) = s.row_of(id) else { return }
+    s.sessions[i].total = move t
+    if !ores.is_empty() { s.sessions[i].ores = ores.clone() }
+    s.sessions[i].ready = true
+    s.desk.old = true
+}
+
+const MONTHS_SHOWN: u64 = 12
+
+/// Adds everything up anew when something came in.
+fn State.add_up(mut s: State) {
+    if !s.desk.old { return }
+    s.desk.old = false
+    let kept: Vec<reporting.Total> = []
+    let isk: Vec<(i64, f64)> = []
+    s.desk.since = 0
+    for r in s.sessions {
+        if r.archived { continue }
+        if r.start > 0 && (s.desk.since == 0 || r.start < s.desk.since) { s.desk.since = r.start }
+        isk.push((r.start, r.total.worth.isk))
+        kept.push(r.total.clone())
+    }
+    s.desk.count = kept.len()
+    s.desk.all = reporting.together(kept)
+    s.desk.months = reporting.by_month(isk, MONTHS_SHOWN)
+}

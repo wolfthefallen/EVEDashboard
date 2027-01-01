@@ -1,0 +1,25 @@
+namespace evedashboard
+
+const RELEASE_SAMPLE: str = "app/testdata/releases-latest.json"
+
+test "a real answer of GitHub is read, and only a newer version counts" {
+    provide { std.sys.Host, core.KeepLog } {
+        provide { core.SavedWeb([(LATEST_URL, 200, std.sys.Fs.read_text(RELEASE_SAMPLE)?)]) } {
+            assert newest_release("0.0.9") == .Newer(Release { tag: "v0.1.0", url: "https://github.com/wolfthefallen/EVEDashboard/releases/tag/v0.1.0" })
+            assert newest_release("0.1.0") == .Current && newest_release("0.2.0") == .Current
+            assert core.WebAsked.asked()[0].ends_with("| EVEDashboard-UpdateCheck | Accept: application/vnd.github+json, X-GitHub-Api-Version: 2022-11-28")
+            assert core.LogKept.lines().is_empty()
+        }
+    }
+}
+
+test "no answer, an odd one or none published yet gives nothing" {
+    provide { std.sys.Host, core.KeepLog } {
+        for (status, text) in [(500u64, ""), (200, "{\"tag_name\": \"v9.0.0\"}"), (200, "not json")] {
+            provide { core.SavedWeb([(LATEST_URL, status, text.clone())]) } { assert newest_release("0.1.0") == .Unknown }
+        }
+        provide { core.SavedWeb([(LATEST_URL, 404, "")]) } { assert newest_release("0.1.0") == .Current }
+        provide { core.SavedWeb([]) } { assert newest_release("0.1.0") == .Unknown }
+        assert core.LogKept.lines().len() == 5
+    }
+}

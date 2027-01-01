@@ -1,0 +1,107 @@
+/// Live with nothing under way: who is being watched and how the last session went. Nothing to set up.
+namespace evedashboard
+
+/// Shown instead of a screen while there is no store to read.
+fn no_store(s: State, mut v: ui.View<Msg>, p: Pal) {
+    match s.store {
+        .Busy => notice(mut v, p, "Another program is using your data", ["Close the older EVE Dashboard, then try again."]) { mut v => btn(mut v, p, "again", "Try again", true, .Ask(.Retry)) }
+        .Broken => notice(mut v, p, "Your data could not be opened", [s.why.clone()]) { mut v =>
+            btn(mut v, p, "again", "Try again", true, .Ask(.Retry))
+            btn(mut v, p, "log", "Open the log", false, .Ask(.ShowLog))
+        }
+        .Missing => notice(mut v, p, "Your data could not be copied", [s.why.clone(), "The sessions of the older EVE Dashboard are only read, never changed."]) { mut v => btn(mut v, p, "copy", "Try again", true, .Ask(.CopyStore)) }
+        .Copying => notice(mut v, p, "Copying your data", ["A large history can take a minute."]) { mut _v => () }
+        _ => notice(mut v, p, "Opening your data", []) { mut _v => () }
+    }
+}
+
+/// No folder, or nobody in it.
+fn no_logs(s: State, mut v: ui.View<Msg>, p: Pal) {
+    if s.watch.folder.is_empty() && s.watch.trouble.is_empty() { notice(mut v, p, "Getting ready", []) { mut _v => () }; return }
+    let looked = if s.watch.trouble.is_empty() { "Looked in ${s.watch.folder}." } else { s.watch.trouble }
+    notice(mut v, p, "No game logs found", [looked, "EVE writes them there once a pilot has logged in on this PC."]) { mut v =>
+        btn(mut v, p, "a", "Choose the folder", true, .Ask(.ChooseFolder))
+        btn(mut v, p, "b", "Look again", false, .Ask(.LookAgain))
+    }
+}
+
+/// Somebody whose client wrote a line within this time is taken to be playing.
+const HERE_MS: i64 = 5 * core.MINUTE_MS
+
+fn watched(s: State, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    if s.watch.seen.is_empty() { return }
+    v.col("watched", ui.Box { w: .Fixed { pt: w }, gap: 0.0 }) { mut v =>
+        v.row("h", ui.Box { h: p.px(28.0), align: .Center }) { mut v =>
+            cell(mut v, p, "a", "Watching ${core.some_of(s.watch.seen.len(), "pilot")}", .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+            cell(mut v, p, "b", "Last seen", p.px(120.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+        }
+        for i in 0..s.watch.seen.len() {
+            let q = s.watch.seen[i]
+            let here = s.now - q.at < HERE_MS
+            rule(mut v, p, "l$i")
+            v.row("p$i", ui.Box { h: p.px(38.0), gap: 10.0, align: .Center }) { mut v =>
+                dot(mut v, p, "d", 7.0, if here { p.good } else { p.faint })
+                cell(mut v, p, "n", q.name, .Fill, 14.0, ui.FACE_SEMIBOLD, if here { p.text } else { p.dim }, false)
+                cell(mut v, p, "w", core.last_seen(q.at, s.now), p.px(120.0), 12.5, ui.FACE_REGULAR, p.dim, true)
+            }
+        }
+    }
+}
+
+fn last_session(d: Detail, mut v: ui.View<Msg>, w: f32, p: Pal) {
+    v.col("last", ui.Box { w: .Fixed { pt: w }, gap: 10.0 }) { mut v =>
+        v.row("h", ui.Box { h: p.px(28.0), align: .Center }) { mut v => say(mut v, p, "a", "Last session", 12.0, ui.FACE_REGULAR, p.dim) }
+        // Sessions the app names itself already say which day it was.
+        let day = core.iso_day(core.day_number(d.start))
+        say(mut v, p, "n", if d.name.contains(day) { core.weekday_of(d.start) } else { "${d.name}, ${core.weekday_of(d.start)}" }, 15.0, ui.FACE_SEMIBOLD, p.text)
+        v.row("m", ui.Box { w: .Hug, gap: 7.0, align: .Baseline }) { mut v =>
+            say(mut v, p, "n", core.glance(d.stats.worth.isk), 40.0, NUM_BOLD, p.good)
+            say(mut v, p, "u", "ISK", 13.0, ui.FACE_REGULAR, p.dim)
+        }
+        v.row("figs", ui.Box { w: .Hug, gap: 18.0, align: .Baseline }) { mut v =>
+            figure(mut v, p, "h", core.glance(core.per_hour(d.stats.worth.isk, d.stats.active)), "ISK/h")
+            figure(mut v, p, "t", core.dur(whole_secs(d.stats.active)), "")
+        }
+        v.row("go", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v => btn(mut v, p, "o", "Open", false, .Open(d.id.clone())) }
+    }
+}
+
+/// One thing to offer, with a yes and a no. Shown until the user answers.
+fn offer(mut v: ui.View<Msg>, p: Pal, title: str, help: str, move yes: Msg, move no: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line) })
+    v.row("offer", ui.Box { gap: 14.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: st }) { mut v =>
+        v.col("x", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, p, "a", title, 14.0, ui.FACE_SEMIBOLD, p.text)
+            say(mut v, p, "b", help, 12.5, ui.FACE_REGULAR, p.dim)
+        }
+        btn(mut v, p, "y", "Yes", false, move yes)
+        link_btn(mut v, p, "n", "No thanks", move no)
+    }
+}
+
+fn ready(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let last = !s.live.id.is_empty()
+    let asks = !s.set.autostart_asked && s.autostart == .Off
+    let wide: f32 = if narrow { w - 32.0 } else { smaller(860.0 * p.z, w - 32.0) }
+    v.scroll("start", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, if narrow { 22.0 } else { 40.0 }) }) { mut v => v.col("mid", ui.Box { align: .Center }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed { pt: wide }, gap: 24.0 }) { mut v =>
+            v.col("t", ui.Box { gap: 4.0 }) { mut v =>
+                say(mut v, p, "a", "Ready when you are", 30.0, NUM_BOLD, p.text)
+                say(mut v, p, "b", if narrow { "Just mine. The first ore starts a session." } else { "Just mine. The first ore from any pilot starts a session, and everything is saved by itself." }, 14.0, ui.FACE_REGULAR, p.dim)
+            }
+            if asks { offer(mut v, p, "Start with Windows?", if narrow { "Then it is always recording." } else { "Then it is always recording. It waits as a small icon beside the clock." }, .Ask(.Autostart(true)), .Set(.AutostartAsked)) }
+            if narrow {
+                if last { last_session(s.live, mut v, wide, p) }
+                watched(s, mut v, wide, p)
+            } else {
+                v.row("two", ui.Box { gap: 56.0 * p.z }) { mut v =>
+                    let side = 300.0 * p.z
+                    watched(s, mut v, if last { wide - side - 56.0 * p.z } else { wide }, p)
+                    if last { last_session(s.live, mut v, side, p) }
+                }
+            }
+        }
+    } }
+}

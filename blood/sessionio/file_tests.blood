@@ -1,0 +1,135 @@
+namespace sessionio
+
+const TOOK: i64 = 1_800_000_000_000
+
+/// A session with two pilots, a pause, ore, residue without an ore, and a price.
+fn full_session() -> str needs { sql.Db } fails { sql.Error } {
+    let id = saved("Round trip \"ä\"", [(0, 10, 0), (10, 20, 1), (20, 30, 0)], [1, 22])?
+    let _ = sql"UPDATE session SET notes = 'sample notes' WHERE session_id = $id".exec()?
+    let _ = sql"INSERT INTO pilot (pilot_id, name) VALUES (2, 'Bjorn')".exec()?
+    let _ = sql"INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ($id, 2, 'Booster')".exec()?
+    let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ($id, 2, ${core.iso(at_min(5))}, 'Residue', NULL, 7, NULL, 'Booster')".exec()?
+    let _ = sql"INSERT INTO market_stations (station_id, system_name, station_name) VALUES (60003760, 'Jita', 'IV - Moon 4')".exec()?
+    let _ = sql"INSERT INTO market_data (type_id, station_id, session_id, fetched_at, isk_buy) VALUES (34, 60003760, $id, '2026-05-05T12:00:00.0000000+00:00', 3.97)".exec()?
+    id
+}
+
+fn import_refusal(text: str) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = import_text(std.bytes.of_str(text), 1) catch { store.Refused { reason } => return reason, e => fail e }
+    ""
+}
+
+test "a session goes out and comes back in with everything it has" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let id = full_session()?
+        let before = export_text(id, "0.2.0", TOOK)?
+        assert before.contains("\"format\": \"$FORMAT\"") && before.contains("\"schema_version\": 1") && before.contains("\"notes\": \"sample notes\"")
+        assert import_text(std.bytes.of_str(before), 1)? == Imported { id: id.clone(), name: "Round trip \"ä\"", known: true }
+        let _ = sql"DELETE FROM market_data".exec()?
+        let _ = remove(id)?
+        let _ = sql"DELETE FROM pilot".exec()?
+        let back = import_text(std.bytes.of_str(before), 1)?
+        assert back.id == id && !back.known && back.rows == 3 && back.notes.is_empty()
+        assert rows_of(id)? == "1 12:01 Tick 1230 50 5.0 Miner, 2 12:05 Residue - 7 - Booster, 1 12:22 Tick 1230 50 5.0 Miner"
+        assert runs_of(id)? == "0-10 (10-20) 20-30"
+        assert store.members_of(id)?.len() == 2
+        assert sql"SELECT isk_buy || ' ' || COALESCE(isk_sell, '-') || ' ' || fetched_at FROM market_data WHERE session_id = $id".scalar<str>()? == "3.97 - 2026-05-05T12:00:00.0000000+00:00"
+    }
+}
+
+test "an archived session stays archived, and a renamed one is still the same" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let id = saved("Old name", [(0, 10, 0)], [1])?
+        let _ = sql"UPDATE session SET archived = 1, merged_into = 'feedface', name = 'New name'".exec()?
+        let text = export_text(id, "0.2.0", TOOK)?
+        assert import_text(std.bytes.of_str(text), 1)?.known
+        let _ = remove(id)?
+        let _ = import_text(std.bytes.of_str(text), 1)?
+        assert sql"SELECT session_id || archived || merged_into || name FROM session".scalar<str>()? == "${id}1feedfaceNew name"
+    }
+}
+
+test "an old file with a numbered session gets the id it would have had" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        // The shape of a real export of an early version.
+        let old = """
+        {
+          "_manifest": { "format": "EveDashboardSessionExport", "schema_version": 1, "app_version": "1.0.0.0", "exported_at": "2026-05-26T20:18:06.3099922+00:00", "session_id": 19, "session_name": "Legacy" },
+          "session": [ { "session_id": 19, "name": "Legacy", "notes": null } ],
+          "session_time": [ { "session_time_id": 46, "session_id": 19, "start_time": "2026-05-17T23:20:00.000Z", "stop_time": "2026-05-17T23:30:00.000Z", "is_pause": 0 }, { "session_time_id": 45, "session_id": 19, "start_time": "2026-05-17T22:06:31.086Z", "stop_time": "2026-05-17T23:16:08.127Z", "is_pause": 0 } ],
+          "pilot": [ { "pilot_id": 1, "name": "Asgar" } ],
+          "session_pilot": [ { "session_id": 19, "pilot_id": 1 } ],
+          "log": [ { "log_id": 5, "session_id": 19, "pilot_id": 1, "eve_timestamp": "2026-05-17T22:06:31.000Z", "event_kind": "Tick", "type_id": 46675, "units": 94, "volume_m3": 9.4, "later": [1, {}] } ],
+          "market_stations": [ { "station_id": 60003760, "system_name": "Jita", "station_name": "IV", "region_id": 10000002, "region_name": "The Forge" } ],
+          "market_data": [ { "market_data_id": 934, "type_id": 34, "station_id": 60003760, "fetched_at": "2026-05-06T21:59:20.4417879+00:00", "isk_buy": 3.97, "isk_sell": 4.07 } ]
+        }
+        """
+        assert import_refusal("\u{feff}$old")? == ""
+        let done = import_text(std.bytes.of_str(old), 1)?
+        assert done.known
+        assert done.id == core.session_id("Legacy", "2026-05-17T22:06:31.086Z")
+        assert sql"SELECT archived FROM session".scalar<i64>()? == 0
+        assert sql"SELECT role FROM log".scalar<str>()? == "Miner" && sql"SELECT role FROM session_pilot".scalar<str>()? == "Miner"
+        let id = done.id.clone()
+        assert sql"SELECT COUNT(*) FROM market_data WHERE session_id = $id".scalar<i64>()? == 1
+    }
+}
+
+test "names the store has stay, and the file's are told" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let id = full_session()?
+        let text = export_text(id, "0.2.0", TOOK)?
+        let _ = remove(id)?
+        let _ = sql"UPDATE pilot SET name = 'Renamed' WHERE pilot_id = 1".exec()?
+        let _ = sql"UPDATE market_stations SET station_name = 'Other'".exec()?
+        let _ = sql"DELETE FROM market_data".exec()?
+        assert import_text(std.bytes.of_str(text), 1)?.notes == ["the pilot Asgar is Renamed here", "the station Jita IV - Moon 4 is Jita Other here"]
+        assert sql"SELECT name FROM pilot WHERE pilot_id = 1".scalar<str>()? == "Renamed"
+    }
+}
+
+test "a session that was under way ends after its last ore" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let id = saved("Live", [(0, 10, 0), (10, 20, 1), (20, 30, 0)], [1, 22])?
+        let _ = sql"UPDATE session_time SET stop_time = NULL WHERE start_time = ${core.iso(at_min(20))}".exec()?
+        let text = export_text(id, "0.2.0", TOOK)?
+        let _ = remove(id)?
+        let _ = import_text(std.bytes.of_str(text), 5 * core.MINUTE_MS)?
+        assert runs_of(id)? == "0-10 (10-20) 20-27"
+        // One that was paused loses the open pause.
+        let _ = sql"DELETE FROM session_time WHERE start_time = ${core.iso(at_min(20))}".exec()?
+        let _ = sql"UPDATE session_time SET stop_time = NULL WHERE is_pause = 1".exec()?
+        let paused = export_text(id, "0.2.0", TOOK)?
+        let _ = remove(id)?
+        let _ = import_text(std.bytes.of_str(paused), 1)?
+        assert runs_of(id)? == "0-10" && store.unfinished(1)? is .None
+    }
+}
+
+test "what is no session file, or a newer or damaged one, is refused and leaves nothing" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        assert import_refusal("not json")?.contains("not a session file")
+        assert import_refusal("")?.contains("not a session file")
+        assert import_refusal("{\"some_other_format\": true}")?.contains("not a file with a session")
+        let id = full_session()?
+        let text = export_text(id, "0.2.0", TOOK)?
+        let _ = remove(id)?
+        let _ = sql"DELETE FROM market_data".exec()?
+        let _ = sql"DELETE FROM pilot".exec()?
+        assert import_refusal(text.replace("\"schema_version\": 1", "\"schema_version\": 99"))?.contains("newer version")
+        assert import_refusal(text[0..text.len() - 300].clone())? != ""
+        assert import_refusal(text.replace("\"event_kind\": \"Tick\"", "\"event_kind_\": 1"))?.contains("damaged")
+        // A row of a pilot the file does not have breaks the import in the middle.
+        let odd: Option<Imported> = try import_text(std.bytes.of_str(text.replace("\"pilot_id\": 1,\n      \"eve", "\"pilot_id\": 999,\n      \"eve")), 1)
+        assert odd is .None
+        assert sql"SELECT (SELECT COUNT(*) FROM session) + (SELECT COUNT(*) FROM session_time) + (SELECT COUNT(*) FROM pilot) + (SELECT COUNT(*) FROM log)".scalar<i64>()? == 0
+        let none: Option<str> = try export_text("nobody", "0.2.0", TOOK)
+        assert none is .None
+    }
+}

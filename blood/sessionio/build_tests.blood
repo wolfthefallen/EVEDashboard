@@ -1,0 +1,166 @@
+namespace sessionio
+
+const VELDSPAR: i64 = 1230
+
+fn at_min(min: i64) -> i64 { (core.moment(2026, 5, 5, 12, 0, 0) ?? 0) + min * core.MINUTE_MS }
+
+fn over(a: i64, b: i64) -> core.Span { core.Span { start: at_min(a), stop: at_min(b) } }
+
+fn small_game() -> core.GameData {
+    let g = core.GameData.new()
+    g.add_ore(core.Product { type_id: VELDSPAR, name: "Veldspar", volume: 0.1, portion: 100 })
+    move g
+}
+
+fn dig(pilot: i64, min: i64, type_id: Option<i64>, units: i64) -> core.MiningEvent {
+    core.MiningEvent { kind: .Tick, at: at_min(min), pilot, ore: "Veldspar", type_id, units }
+}
+
+fn wish(events: [core.MiningEvent], merge: [str]) -> Request {
+    Request { name: "Rebuilt", notes: .Some("notes"), window: over(0, 60), roster: [core.Pilot { id: 1, name: "Asgar" }, core.Pilot { id: 2, name: "Bjorn", role: .Booster }], events: [e.clone() for e in events], merge: merge.to_vec(), idle_minutes: 5 }
+}
+
+/// Every row of a session as text, in time order.
+fn rows_of(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    std.text.join(sql.column<str>(sql"SELECT pilot_id || ' ' || substr(eve_timestamp, 12, 5) || ' ' || event_kind || ' ' || COALESCE(type_id, '-') || ' ' || units || ' ' || COALESCE(volume_m3, '-') || ' ' || role FROM log WHERE session_id = $id ORDER BY eve_timestamp, pilot_id")?, ", ")
+}
+
+/// The runs and pauses of a session in minutes after noon, pauses in brackets.
+fn runs_of(id: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for s in store.stretches(id)? {
+        let text = "${(s.start - at_min(0)) / core.MINUTE_MS}-${((s.stop ?? 0) - at_min(0)) / core.MINUTE_MS}"
+        out.push(if s.pause { "($text)" } else { text })
+    }
+    std.text.join(out, " ")
+}
+
+/// Saves a session of pilot 1 with ore of 5 m3 at some minutes.
+fn saved(name: str, times: [(i64, i64, i64)], ore: [i64]) -> str needs { sql.Db } fails { sql.Error } {
+    let id = core.session_id(name, core.iso(at_min(times[0].0)))
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, $name)".exec()?
+    for (from, to, pause) in times { let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, ${core.iso(at_min(from))}, ${core.iso(at_min(to))}, $pause)".exec()? }
+    let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES (1, 'Asgar')".exec()?
+    let _ = sql"INSERT INTO session_pilot (session_id, pilot_id) VALUES ($id, 1)".exec()?
+    for min in ore { let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3) VALUES ($id, 1, ${core.iso(at_min(min))}, 'Tick', $VELDSPAR, 50, 5.0)".exec()? }
+    id
+}
+
+/// The sessions that are not archived, the earliest first.
+fn ids_now() -> str needs { sql.Db, std.Log } fails { sql.Error } { std.text.join([s.id.clone() for s in store.saved_spans(at_min(9_999))?], " ") }
+
+fn refusal(r: Request) -> str needs { sql.Db } fails { sql.Error } {
+    let _ = build(r, small_game()) catch { store.Refused { reason } => return reason, e => fail e }
+    ""
+}
+
+test "ore from the logs becomes a session with its pilots, rows and pauses" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let b = build(wish([dig(1, 10, .Some(VELDSPAR), 100), dig(1, 14, .Some(VELDSPAR), 100), dig(2, 12, .Some(VELDSPAR), 30)], []), small_game())?
+        assert b.id == core.session_id("Rebuilt", core.iso(at_min(0))) && b.parsed == 3 && b.copied == 0 && b.archived.is_empty() && b.window == over(0, 60)
+        assert sql"SELECT name || notes || archived FROM session".scalar<str>()? == "Rebuiltnotes0"
+        assert store.members_of(b.id)? == [core.Pilot { id: 1, name: "Asgar" }, core.Pilot { id: 2, name: "Bjorn", role: .Booster }]
+        assert rows_of(b.id)? == "1 12:10 Tick 1230 100 10.0 Miner, 2 12:12 Tick 1230 30 3.0 Booster, 1 12:14 Tick 1230 100 10.0 Miner"
+        assert runs_of(b.id)? == "(0-10) 10-19 (19-60)"
+    }
+}
+
+test "ore that belongs to another session is left out, for that pilot and that time only" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let r = wish([dig(1, 10, .Some(VELDSPAR), 1), dig(1, 20, .Some(VELDSPAR), 1), dig(2, 20, .Some(VELDSPAR), 1)], [])
+        r.exclusions = [core.Exclusion { pilot: 1, time: over(15, 25), session: "other" }]
+        let b = build(r, small_game())?
+        assert b.parsed == 2 && b.owned == 1
+        assert rows_of(b.id)? == "1 12:10 Tick 1230 1 0.1 Miner, 2 12:20 Tick 1230 1 0.1 Booster"
+    }
+}
+
+test "ore nobody knows and pilots who are not in it are left out, residue stays" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let lost = core.MiningEvent { kind: .Residue, at: at_min(11), pilot: 1, ore: "", type_id: .None, units: 7 }
+        let b = build(wish([dig(1, 10, .None, 100), lost, dig(99, 12, .Some(VELDSPAR), 100)], []), small_game())?
+        assert b.unknown == 1 && b.strangers == 1 && b.parsed == 1
+        assert rows_of(b.id)? == "1 12:11 Residue - 7 - Miner"
+        // Residue is not mining, so all of it is pause.
+        assert runs_of(b.id)? == "(0-60)"
+    }
+}
+
+test "a saved session goes in with its own rows and is archived" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let old = saved("Earlier", [(20, 30, 0), (30, 35, 1), (35, 40, 0)], [22, 37])?
+        let b = build(wish([dig(1, 25, .Some(VELDSPAR), 100), dig(2, 25, .Some(VELDSPAR), 100), dig(1, 50, .Some(VELDSPAR), 100)], [old.clone()]), small_game())?
+        assert b.copied == 2 && b.parsed == 2 && b.owned == 1 && b.archived == [old.clone()]
+        assert rows_of(b.id)? == "1 12:22 Tick 1230 50 5.0 Miner, 2 12:25 Tick 1230 100 10.0 Booster, 1 12:37 Tick 1230 50 5.0 Miner, 1 12:50 Tick 1230 100 10.0 Miner"
+        assert sql"SELECT merged_into FROM session WHERE session_id = $old AND archived = 1".scalar<str>()? == b.id
+        assert rows_of(old)? == "1 12:22 Tick 1230 50 5.0 Miner, 1 12:37 Tick 1230 50 5.0 Miner"
+        assert runs_of(b.id)? == "(0-20) 20-30 (30-35) 35-40 (40-50) 50-55 (55-60)"
+    }
+}
+
+test "a saved session that began earlier makes the new one begin there, and its id follows" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let old = saved("Earlier", [(0 - 30, 0 - 10, 0)], [0 - 20])?
+        let b = build(wish([], [old]), small_game())?
+        assert b.window == over(0 - 30, 60) && b.id == core.session_id("Rebuilt", core.iso(at_min(0 - 30)))
+        assert runs_of(b.id)? == "-30--10 (-10-60)"
+    }
+}
+
+test "the same session cannot be built twice, and the failure leaves nothing behind" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let _ = build(wish([dig(1, 10, .Some(VELDSPAR), 100)], []), small_game())?
+        assert refusal(wish([dig(1, 11, .Some(VELDSPAR), 100)], []))?.contains("is there already")
+        assert sql"SELECT COUNT(*) FROM session".scalar<i64>()? == 1 && sql"SELECT COUNT(*) FROM log".scalar<i64>()? == 1
+    }
+}
+
+test "a session that is gone, archived or still under way cannot go into another" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let gone = saved("Gone", [(0, 10, 0)], [])?
+        let _ = sql"UPDATE session SET archived = 1".exec()?
+        let live = saved("Live", [(0, 10, 0)], [])?
+        let _ = sql"UPDATE session_time SET stop_time = NULL WHERE session_id = $live".exec()?
+        assert refusal(wish([], ["nope"]))?.contains("not there any more")
+        assert refusal(wish([], [gone]))?.contains("went into another")
+        assert refusal(wish([], [live]))?.contains("still under way")
+        assert sql"SELECT COUNT(*) FROM session".scalar<i64>()? == 2
+    }
+}
+
+test "a request that makes no sense is refused" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let blank = wish([], [])
+        blank.name = " "
+        let turned = wish([], [])
+        turned.window = over(10, 0)
+        let nobody = wish([], [])
+        nobody.roster = []
+        for r in [blank, turned, nobody, wish([], ["a", "a"])] { assert !refusal(r)?.is_empty() }
+    }
+}
+
+test "combining keeps every row, names it after its days and gives the sources back when it is deleted" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let a = saved("A", [(0, 10, 0)], [1, 2])?
+        let b = saved("B", [(1500, 1510, 0)], [1501])?
+        let made = combine([b.clone(), a.clone()], 5, small_game())?
+        assert made.name == "5May - 6May 2026 history" && made.copied == 3 && made.window == over(0, 1510)
+        assert runs_of(made.id)? == "0-10 (10-1500) 1500-1510"
+        assert ids_now()? == made.id
+        assert remove(made.id)? == Removed { rows: 3, restored: 2 }
+        assert ids_now()? == "$a $b"
+        assert sql"SELECT COUNT(*) FROM session WHERE merged_into IS NOT NULL".scalar<i64>()? == 0
+        let one: Option<Built> = try combine([a.clone()], 5, small_game())
+        assert one is .None
+    }
+}

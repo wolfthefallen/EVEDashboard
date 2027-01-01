@@ -1,0 +1,122 @@
+/// Things one can press, tick, slide or type into, and the page that says one thing.
+namespace evedashboard
+
+/// A few choices side by side, one of them picked.
+fn segs(mut v: ui.View<Msg>, p: Pal, key: str, labels: [str], pick: u64, sends: [Msg]) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line) })
+    v.row(key, ui.Box { w: .Hug, gap: 2.0, style: st, pad: ui.Insets.all(2.0) }) { mut v =>
+        for i in 0..labels.len() {
+            let on_it = i == pick
+            let b = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0 * p.z, 5.0 * p.z), radius: 5.0, bg: .Some(if on_it { p.pick } else { ui.Color.clear() })
+                border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice)
+                color: .Some(if on_it { p.text } else { p.dim }), hover_color: .Some(p.text), font: ui.Font.sized(13.0 * p.z, ui.FACE_SEMIBOLD)
+            })
+            v.button_styled("s$i", labels[i], b, sends[i].clone())
+            v.describe_radio(on_it)
+        }
+    }
+}
+
+/// On or off. `label` is for screen readers; the text beside it is drawn by the page.
+fn toggle(mut v: ui.View<Msg>, p: Pal, key: str, label: str, on_it: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 11.0 * p.z, bg: .Some(if on_it { p.ice } else { p.line }), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.text) })
+    v.row(key, ui.Box { w: p.px(38.0), h: p.px(22.0), style: st, align: .Center, justify: if on_it { .End } else { .Start }, pad: ui.Insets.xy(3.0 * p.z, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on_it)
+        v.describe_label(label)
+        dot(mut v, p, "k", 14.0, if on_it { p.bg } else { p.dim })
+    }
+}
+
+/// 0 to 100 on a line `w` wide, by mouse or with the arrow keys. Each step sends the volume.
+fn volume_line(mut v: ui.View<Msg>, p: Pal, key: str, w: f32, value: i64, works: bool) {
+    let knob: f32 = 16.0 * p.z
+    let ink = if works { p.ice } else { p.faint }
+    let done = (w - knob) * value.to_f32() / 100.0
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: p.px(28.0), align: .Center, style: st }) { mut v =>
+        v.describe_label("Volume")
+        v.describe_range(value.to_f32(), 0.0, 100.0, works, true)
+        if works {
+            v.on_drag { e => if e.kind is .End | .Cancel { .None } else { .Some(Msg.Set(.Volume(volume_at(e.x - e.rect.x, e.rect.w, knob)))) } }
+            v.on_click(.Nothing)
+            for (k, by) in [(ui.KeyIn.Left, -5i64), (ui.KeyIn.Down, -5), (ui.KeyIn.Right, 5), (ui.KeyIn.Up, 5), (ui.KeyIn.Home, -100), (ui.KeyIn.End, 100)] {
+                v.on_key(k, ui.Mods {}, .Set(.Volume(std.num.max(std.num.min(value + by, 100), 0))))
+            }
+        }
+        let left = v.style(ui.Style { bg: .Some(ink), radius: 2.0 })
+        let right = v.style(ui.Style { bg: .Some(p.line), radius: 2.0 })
+        let round = v.style(ui.Style { bg: .Some(if works { p.text } else { p.faint }), radius: knob / 2.0 })
+        v.rect("a", ui.Box { w: .Fixed { pt: done }, h: .Fixed { pt: 4.0 }, style: left })
+        v.rect("k", ui.Box { w: .Fixed { pt: knob }, h: .Fixed { pt: knob }, style: round })
+        v.rect("b", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: right })
+    }
+}
+
+/// The volume at a place on the line, in steps of five.
+fn volume_at(x: f32, w: f32, knob: f32) -> i64 {
+    let part = if w > knob { (x - knob / 2.0) / (w - knob) } else { 0.0 }
+    if part <= 0.0 { return 0 }
+    if part >= 1.0 { return 100 }
+    (part * 20.0 + 0.5).to_i64() * 5
+}
+
+/// A box to tick.
+fn check(mut v: ui.View<Msg>, p: Pal, key: str, label: str, on_it: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 4.0, border_w: 1.5, border: .Some(if on_it { p.ice } else { p.faint }), pressed_border: .Some(p.text), bg: .Some(if on_it { p.ice } else { ui.Color.clear() }) })
+    v.row(key, ui.Box { w: p.px(18.0), h: p.px(18.0), style: st, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on_it)
+        v.describe_label(label)
+        if on_it { v.system_symbol("k", "checkmark", 12.0 * p.z, 11.0 * p.z, 7u8, ui.IconTint.Color { color: p.bg }) }
+    }
+}
+
+/// A small button with an arrow, dead when there is nowhere to go.
+fn arrow(mut v: ui.View<Msg>, p: Pal, key: str, label: str, symbol: str, works: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 5.0, hover_bg: .Some(if works { p.hover } else { ui.Color.clear() }), bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice) })
+    v.row(key, ui.Box { w: p.px(26.0), h: p.px(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if works { v.on_click(move msg); v.describe_label(label) }
+        v.system_symbol("i", symbol, 13.0 * p.z, 12.0 * p.z, 6u8, ui.IconTint.Color { color: if works { p.dim } else { p.line } })
+    }
+}
+
+/// One line to type into. While it is empty it shows its label in grey. `good` is false while what stands there cannot be used.
+fn entry(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str, w: ui.Sizing, good: bool, e: Entry) {
+    let st = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(if good { p.line } else { p.warn }), bg: .Some(p.panel), color: .Some(if value.is_empty() { p.faint } else { p.text }), caret_ink: .Some(p.ice) })
+    let spec = ui.FieldSpec { w, h: p.px(32.0), font: .Some(ui.Font.sized(13.0 * p.z, ui.FACE_REGULAR)), style: st }
+    v.field(key, label, value, spec, { move t => Msg.Type(e, move t) })
+}
+
+/// A page that sits in the middle of the window with one thing to say.
+fn notice(mut v: ui.View<Msg>, p: Pal, title: str, lines: [str], buttons: |mut ui.View<Msg>| -> ()) {
+    let w = v.width()
+    let small = w < 592.0 * p.z
+    v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+        v.col("in", ui.Box { w: .Fixed { pt: if small { w - 32.0 } else { 560.0 * p.z } }, gap: 12.0 }) { mut v =>
+            say(mut v, p, "t", title, if small { 24.0 } else { 30.0 }, NUM_BOLD, p.text)
+            for i in 0..lines.len() { if !lines[i].is_empty() { say(mut v, p, "l$i", lines[i], 14.0, ui.FACE_REGULAR, p.dim) } }
+            v.row("b", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { top: 10.0 } }) { mut v => buttons(mut v) }
+        }
+    }
+}
+
+/// A back button, for pages that open inside a tab. Escape does the same.
+fn back(mut v: ui.View<Msg>, p: Pal, label: str) {
+    v.row("back", ui.Box { w: .Hug }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Show(.None))
+        btn(mut v, p, "b", "Back to $label", false, .Show(.None))
+    }
+}
+
+/// One line of the settings: what it is, a word of help, and the thing itself.
+fn setting(mut v: ui.View<Msg>, p: Pal, key: str, label: str, help: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { min_h: 46.0 * p.z, gap: 20.0, align: .Center }) { mut v =>
+        v.col("x", ui.Box { gap: 2.0 }) { mut v =>
+            say(mut v, p, "a", label, 14.0, ui.FACE_SEMIBOLD, p.text)
+            if !help.is_empty() { say(mut v, p, "b", help, 12.5, ui.FACE_REGULAR, p.dim) }
+        }
+        body(mut v)
+    }
+}

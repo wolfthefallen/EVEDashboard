@@ -1,0 +1,121 @@
+namespace evedashboard
+
+fn on_day(day: i64, saved: bool) -> PastDay { PastDay { day, saved, pilots: 1 } }
+
+/// The page with days 100 to 104, of which 102 is saved.
+fn five_days() -> State {
+    let s = State { store: .Open }
+    send(mut s, .Past(.Open))
+    take(mut s, .Past(.Read))
+    s.sends = []
+    take(mut s, .Past(.Days([on_day(d, d == 102) for d in 100i64..105])))
+    s
+}
+
+fn picked_days(s: State) -> str { std.text.join([ "$d" for d in s.past.picked()], " ") }
+
+test "every day that is not saved is picked, and a click or a drag leaves days out" {
+    let s = five_days()
+    assert s.past.stage == .Ready && picked_days(s) == "100 101 103 104" && s.past.count() == 4 && s.past.year == 1970 && s.past.month == 3
+    send(mut s, .Past(.Turn(103)))
+    send(mut s, .Past(.Turn(102)))
+    assert picked_days(s) == "100 101 104"
+    // Dragging shows the range first and counts when the mouse is let go. Any day still in: all go out.
+    send(mut s, .Past(.Sweep { from: 104, to: 101, done: false }))
+    assert picked_days(s) == "100 101 104" && s.past.sweep is .Some(_)
+    send(mut s, .Past(.Sweep { from: 104, to: 101, done: true }))
+    assert picked_days(s) == "100" && s.past.sweep is .None
+    send(mut s, .Past(.Sweep { from: 101, to: 104, done: true }))
+    assert picked_days(s) == "100 101 103 104"
+    send(mut s, .Past(.All(false)))
+    assert s.past.count() == 0
+    send(mut s, .Past(.Build))
+    assert s.past.stage == .Ready && s.sends.is_empty()
+    send(mut s, .Past(.All(true)))
+    send(mut s, .Past(.Each(false)))
+    assert s.past.count() == 1
+}
+
+test "building sends what is picked, cannot be left, and works the days out again" {
+    let s = five_days()
+    send(mut s, .Past(.Turn(100)))
+    send(mut s, .Past(.Build))
+    assert s.past.stage == .Building && s.past.of == 3 && s.sends.len() == 1
+    let sent = if s.sends[0] is .Work(.BuildPast(q)) { q == Picks { days: [101, 103, 104], each: true, merge: false } } else { false }
+    assert sent
+    s.sends = []
+    send(mut s, .Past(.Close))
+    send(mut s, .Past(.Turn(101)))
+    assert s.past.open && s.past.count() == 3
+    send(mut s, .Past(.Stop))
+    let r = PastResult { made: 1, rows: 1200, of: 3, stopped: true }
+    take(mut s, .Past(.Built(r.clone())))
+    assert s.past.stage == .Planning && s.past.result == .Some(r) && s.sends.len() == 2
+    send(mut s, .Past(.Close))
+    assert !s.past.open && s.trim
+    // What still comes for a page that is gone changes nothing.
+    take(mut s, .Past(.Days([on_day(1, false)])))
+    assert s.past.days.is_empty()
+}
+
+test "the result says what was made and what was not" {
+    assert PastResult { made: 57, rows: 2_130_617, of: 57 }.line() == "Added 57 sessions with 2,130,617 lines."
+    assert PastResult { made: 1, rows: 3, of: 3, stopped: true }.line() == "Added 1 session with 3 lines, then you cancelled."
+    assert PastResult { of: 1, failed: ["No."] }.line() == "No session was built. 1 session could not be built: No."
+}
+
+test "a place in the year is a day, and outside it the nearest" {
+    // 2026 begins on a Thursday, so its grid begins on Monday 29 December.
+    let first = core.year_start(2026)
+    let monday = first - 3
+    assert day_under(1.0, 31.0, 10.0, 53, monday, first, 365) == first
+    assert day_under(11.0, 1.0, 10.0, 53, monday, first, 365) == first + 4
+    assert day_under(-50.0, -9.0, 10.0, 53, monday, first, 365) == first
+    assert day_under(9_999.0, 9_999.0, 10.0, 53, monday, first, 365) == first + 364
+    assert month_label(56 * 12 + 11) == "December 2026"
+}
+
+test "a session's name is a file name" {
+    assert file_name("2026-10-14 Wed history (ends 15Oct)") == "2026-10-14 Wed history (ends 15Oct).json"
+    assert file_name("a/b\\c:d*e?\"<>|é") == "a-b-c-d-e-----é.json"
+}
+
+test "deleting and combining ask first" {
+    let s = three()
+    send(mut s, .Desk(.Do))
+    assert s.sends.is_empty()
+    s.open = Detail { id: "a" }
+    send(mut s, .Desk(.Consider(.Delete)))
+    assert s.desk.doubt == .Delete
+    send(mut s, .Desk(.Consider(.None)))
+    send(mut s, .Desk(.Do))
+    assert s.sends.is_empty()
+    send(mut s, .Desk(.Consider(.Delete)))
+    // Looking at another session takes the question away.
+    send(mut s, .Open("b"))
+    assert s.desk.doubt == .None
+    send(mut s, .Desk(.Consider(.Delete)))
+    send(mut s, .Desk(.Do))
+    assert s.sends.len() == 1 && s.sends[0] is .Work(.Delete(_))
+    send(mut s, .Desk(.Tick("a")))
+    send(mut s, .Desk(.Tick("b")))
+    send(mut s, .Desk(.Consider(.Combine)))
+    send(mut s, .Desk(.Do))
+    let both = if s.sends[1] is .Work(.Combine(ids)) { std.text.join(ids, " ") == "a b" } else { false }
+    assert both && s.desk.ticks.is_empty()
+}
+
+test "a session that is gone from the list is not shown any more" {
+    let s = three()
+    send(mut s, .Open("b"))
+    s.open = Detail { id: "b" }
+    take(mut s, .Sessions([row("a", 3_000, "a")], 0))
+    assert s.open.id.is_empty() && s.desk.at == "a"
+}
+
+test "a day says when it was mined, also past midnight" {
+    let d = PastDay { day: 0, time: core.Span { start: eve_moment(22, 15), stop: eve_moment(23, 40) } }
+    assert d.when() == "22:15 to 23:40"
+    d.time.stop += 30 * core.MINUTE_MS
+    assert d.when() == "22:15 to 06 May, 00:10" || d.when() == "22:15 to 6 May, 00:10"
+}

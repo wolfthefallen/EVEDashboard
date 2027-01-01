@@ -1,0 +1,10 @@
+/// Finds and reads EVE's gamelogs.
+Package {
+    name: "mining"
+    version: "0.2.0"
+    caps: [.Fs]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+    ]
+}

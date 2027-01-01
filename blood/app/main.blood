@@ -1,0 +1,99 @@
+/// EVE Dashboard: starts the background work, then runs the windows.
+namespace evedashboard
+
+/// Where the app keeps its data: the folder of version 0.1, so everything saved comes along.
+const DATA_FOLDER: str = "EveDashboard"
+const OLD_FOLDER: str = "EveDashboard"
+/// What the folder was called before the app got its name.
+const FIRST_FOLDER: str = "EveMiningDashboard"
+
+/// This app's version, as GitHub's tags count them.
+const VERSION: str = "0.2.0"
+
+struct Start {
+    dir: str
+    old: str
+    logs: str = ""
+    background: bool = false
+    offline: bool = false
+    /// Not a test: the data is in its usual place.
+    usual: bool = true
+}
+
+/// The folder `name` under `roaming`. When that is the app's own and only its first name is there, the folder is
+/// renamed, as version 0.1 did. If Windows refuses, the first one is used as it is, so nothing saved goes missing.
+fn data_folder(roaming: str, name: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(roaming, name)
+    let first = std.path.join(roaming, FIRST_FOLDER)
+    if name != OLD_FOLDER { return move dir }
+    let moved = try { if !std.sys.Fs.exists(dir)? && std.sys.Fs.exists(first)? { std.sys.Fs.rename(first, dir)? } }
+    if moved is .Err(_) { move first } else { move dir }
+}
+
+/// `--background` starts with the icon only. `--data FOLDER`, `--old STORE`, `--logs FOLDER` and `--offline`,
+/// which behaves as if there were no network, are for tests.
+fn read_start() -> Start needs { std.sys.Env, std.sys.Fs } {
+    let roaming = std.sys.Env.var("APPDATA") ?? "."
+    let out = Start { dir: data_folder(roaming, DATA_FOLDER), old: std.path.join(std.path.join(roaming, OLD_FOLDER), "session.sqlite") }
+    let args = std.os.args()
+    for i in 1..args.len() {
+        if args[i] == "--offline" { out.offline = true }
+        if args[i] == "--background" { out.background = true }
+        if args[i - 1] == "--data" { out.dir = args[i].clone(); out.usual = false }
+        if args[i - 1] == "--logs" { out.logs = args[i].clone() }
+        if args[i - 1] == "--old" { out.old = args[i].clone() }
+    }
+    move out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, winhost.Native, ui.WindowHost } {
+        // Asking C for its marker is what links the exe as a windowed program.
+        if winhost.Native.marker() != 1 { return 9u8 }
+        let at = read_start()
+        // One copy per data folder. A second start only brings the first one's window forward.
+        if winhost.wake_other(at.dir) { return 0u8 }
+        std.sys.Fs.make_dir_all(at.dir) catch { std.sys.IoError { .. } => return 3u8 }
+        let logs = std.path.join(at.dir, "logs")
+        std.sys.Fs.make_dir_all(logs) catch { std.sys.IoError { .. } => return 3u8 }
+        let log_path = std.path.join(logs, "EveDashboard.log")
+        let orders = std.sync.Channel.unbounded<Order>()
+        let news = std.sync.Channel.unbounded<News>()
+        let places = std.sync.Channel.unbounded<Places>()
+        let asks = std.sync.Channel.unbounded<Ask>()
+        let hauls = std.sync.Channel.unbounded<HaulAsk>()
+        let past = std.sync.Channel.unbounded<PastAsk>()
+        let stop = std.sync.Channel.unbounded<bool>()
+        // Only the body of `main` may hand out services that reach C, so the network's are given here.
+        provide { winhost.WindowsWeb } {
+            if at.offline { winhost.stop_web() }
+            scope {
+                let keeper = fork { provide { std.sys.Host, LogFile(log_path, LOG_BYTES) } { provide { std.sys.Env.Snapshot } { store_task(at, orders, asks, past, news, places) } } }
+                let data = fork { provide { std.sys.Host, LogFile(log_path, LOG_BYTES) } { refresh_task(at.dir, orders, news, stop) } }
+                let prices = fork { provide { std.sys.Host, LogFile(log_path, LOG_BYTES) } { price_task(asks, orders) } }
+                let sales = fork { provide { std.sys.Host, LogFile(log_path, LOG_BYTES) } { haul_task(at.dir, hauls, news) } }
+                let library = fork { provide { std.sys.Host, LogFile(log_path, LOG_BYTES) } { past_task(at.dir, past, orders, news) } }
+                run_windows(at, orders, hauls, news, places)
+                let _ = orders.send(.Quit)
+                let _ = hauls.send(HaulAsk { quit: true })
+                let _ = past.send(.Quit)
+                winhost.stop_web()
+                let _ = stop.send(true)
+                let _ = asks.send(Ask { whom: .Nobody, source: .GoonMetrics, place: market.Place { station: 0 }, types: [] })
+                keeper.join_ok()
+                data.join_ok()
+                prices.join_ok()
+                sales.join_ok()
+                library.join_ok()
+            }
+        }
+        std.sync.Channel.release(move orders)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move places)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move hauls)
+        std.sync.Channel.release(move past)
+        std.sync.Channel.release(move stop)
+        0u8
+    }
+}

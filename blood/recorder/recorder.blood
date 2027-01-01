@@ -1,0 +1,229 @@
+/// The recorder. Catching up on what was mined while the app was closed is nothing special: it is a first
+/// round with more lines than usual.
+namespace recorder
+
+/// Records one gamelog folder into the open store.
+pub struct Recorder {
+    priv files: mining.Follower
+    priv ores: mining.OreNames
+    priv rules: core.Machine
+    /// Lines from before these moments are stored already.
+    priv marks: store.Marks
+    priv waiting: Vec<core.MiningEvent> = []
+    /// The first look at the gamelogs is still going on; `gathered` is what it found so far.
+    priv reading: bool = true
+    priv gathered: Vec<core.MiningEvent> = []
+    /// On a store without any session, when the current EVE day began.
+    priv only_from: Option<i64> = .None
+    priv next: u64 = 0
+    /// How far this PC's clock is ahead of EVE's, once that is known.
+    priv ahead: i64 = 0
+    priv tries: u64 = 0
+    /// Everything read at the start has been written.
+    pub caught_up: bool = false
+    /// The session under way.
+    pub session: Option<str> = .None
+}
+
+/// What one round did.
+pub struct Round {
+    /// Lines written.
+    pub kept: u64 = 0
+    /// Sessions that began in it.
+    pub began: Vec<str> = []
+    pub paused: bool = false
+    pub resumed: bool = false
+    /// Lines that are read but not written yet.
+    pub left: u64 = 0
+    /// Why nothing could be written. The next round tries again.
+    pub trouble: str = ""
+}
+
+/// Lines written in one transaction. A crash loses one of these at most, and the next start reads it again.
+const BATCH: u64 = 2_000
+
+/// Bytes read in one round of the first look, so that a round takes a fraction of a second.
+const FIRST_BYTES: u64 = 8_000_000
+
+/// A clock that is off by less than this is not worth correcting.
+const CLOCK_SLACK_MS: i64 = 10_000
+
+/// Goes on where the store stops. `idle_minutes` without ore make a pause. On a store without any session
+/// it begins with the first run of the current EVE day, or with one still going from the day before.
+pub fn Recorder.start(folder: str, move game: core.GameData, idle_minutes: i64, now: i64) -> Recorder needs { std.sys.Fs, sql.Db, std.Log } fails { sql.Error } {
+    let idle = idle_minutes * core.MINUTE_MS
+    let was = store.unfinished(idle)?
+    let saved = store.marks()?
+    let first_time = saved is .None
+    let today = core.day_number(now) * core.DAY_MS
+    let marks = move saved ?? store.Marks { pilots: Map.new(), others: store.Mark { at: today - core.DAY_MS } }
+    let since: Map<i64, i64> = Map.new()
+    for (pilot, mark) in marks.pilots.entries() { let _ = since.insert(pilot, mark.at) }
+    let files = mining.Follower.start(folder, since, marks.others.at)
+    let r = Recorder { files: move files, ores: mining.OreNames.new(move game), rules: core.Machine { idle }, marks: move marks }
+    if move was is .Some(w) {
+        r.session = .Some(w.id.clone())
+        r.rules.now = .Some(w.state.clone())
+    }
+    if first_time { r.only_from = .Some(today) }
+    move r
+}
+
+/// Reads a part of what was written while nobody looked. `true` once that is all read.
+fn Recorder.read_first(mut r: Recorder) -> bool needs { std.sys.Fs, std.Log } {
+    if !r.files.read_some(mut r.gathered, FIRST_BYTES) { return false }
+    let found = std.mem.replace(mut r.gathered, [])
+    r.sort_out(found)
+    if r.only_from is .Some(today) {
+        let from = first_run(r.waiting, today, r.rules.idle) ?? today
+        r.waiting = [e.clone() for e in r.waiting if e.at >= from]
+    }
+    r.reading = false
+    true
+}
+
+/// When the first run of today began, or the one from yesterday that went on past midnight.
+fn first_run(events: [core.MiningEvent], today: i64, idle: i64) -> Option<i64> {
+    for run in core.clusters([e.at for e in events if core.is_ore(e.kind)], idle, .None) {
+        // A run ends `idle` after its last ore, which must itself be of today.
+        if run.stop - idle >= today { return .Some(run.start) }
+    }
+    .None
+}
+
+/// Changes how long nobody may mine before the session pauses. Pauses that are written stay.
+pub fn Recorder.set_idle(mut r: Recorder, minutes: i64) { r.rules.idle = minutes * core.MINUTE_MS }
+
+/// The pilots being watched.
+pub fn Recorder.pilots(r: Recorder) -> Vec<i64> { r.files.pilots() }
+
+/// The pilots being watched and when they were last seen, the latest first.
+pub fn Recorder.seen(mut r: Recorder) -> Vec<mining.Seen> needs { std.sys.Fs } { r.files.seen() }
+
+/// How far this PC's clock is ahead of EVE's, in milliseconds.
+pub fn Recorder.clock_ahead(r: Recorder) -> i64 { r.ahead }
+
+/// How far catching up is, from 0 to 1. Reading is taken as the first half, writing as the second.
+pub fn Recorder.progress(r: Recorder) -> f64 {
+    if r.reading { return if r.files.total == 0 { 0.0 } else { 0.5 * std.num.min(r.files.bytes, r.files.total).to_f64() / r.files.total.to_f64() } }
+    if r.waiting.is_empty() { 1.0 } else { 0.5 + 0.5 * r.next.to_f64() / r.waiting.len().to_f64() }
+}
+
+/// True when catching up takes long enough for somebody to wonder.
+pub fn Recorder.is_long(r: Recorder) -> bool { r.files.total > LONG_BYTES || r.waiting.len() > LONG_LINES }
+
+const LONG_BYTES: u64 = 40_000_000
+const LONG_LINES: u64 = 10_000
+
+/// True while the session under way is paused.
+pub fn Recorder.is_paused(r: Recorder) -> bool { r.rules.now is .Some(u) && u.paused is .Some(_) }
+
+/// Uses newer game data from now on.
+pub fn Recorder.set_game(mut r: Recorder, move game: core.GameData) { r.ores = mining.OreNames.new(move game) }
+
+/// Reads what was added to the gamelogs and leaves out what the store has already.
+fn Recorder.read(mut r: Recorder) needs { std.sys.Fs, std.Log } {
+    let found = r.files.look()
+    r.sort_out(found)
+}
+
+fn Recorder.sort_out(mut r: Recorder, found: [core.MiningEvent]) needs { std.Log } {
+    r.waiting = []
+    r.next = 0
+    for e in found {
+        let event = e.clone()
+        r.ores.name(mut event)
+        if !r.is_stored(event) { r.waiting.push(move event) }
+    }
+}
+
+fn Recorder.is_stored(mut r: Recorder, e: core.MiningEvent) -> bool {
+    let .Some(i) = r.marks.pilots.index_of_opt(e.pilot) else { return e.at < r.marks.others.at }
+    let line = store.Stored { kind: core.kind_text(e.kind), type_id: e.type_id, units: e.units }
+    let known = false
+    r.marks.pilots.with_value_mut(i) { mark =>
+        known = e.at < mark.at
+        if e.at == mark.at {
+            let kept: Vec<store.Stored> = []
+            // Each stored line stands for one line of the log, so two equal ones need two.
+            for s in mark.same { if !known && s == line { known = true } else { kept.push(s.clone()) } }
+            mark.same = move kept
+        }
+    }
+    known
+}
+
+/// Reads what is new and writes it down, all of it or nothing. Call it a few times a second, with this PC's
+/// time. A store that refuses to write is no failure here: the lines wait, and `trouble` says why.
+pub fn Recorder.round(mut r: Recorder, now: i64) -> Round needs { std.sys.Fs, sql.Db, std.Log } {
+    if r.reading && !r.read_first() { return Round { left: 1 } }
+    if r.next == r.waiting.len() && r.caught_up {
+        r.read()
+        if !r.waiting.is_empty() { r.set_clock(now - r.waiting[r.waiting.len() - 1].at) }
+    }
+    // After a failure one line at a time, so one bad line cannot hold up the good ones.
+    let size = if r.tries > 0 { 1 } else { BATCH }
+    let to = std.num.min(r.next + size, r.waiting.len())
+    let rules = r.rules.clone()
+    let acts: Vec<core.Act> = []
+    for i in r.next..to { rules.take(r.waiting[i], mut acts) }
+    if to == r.waiting.len() { rules.clock(now - r.ahead, mut acts) }
+    let out = Round {}
+    match move (try r.write(acts)) {
+        .Ok(w) => {
+            r.session = w.session.clone()
+            out.began = w.began.clone()
+            r.rules = move rules
+            r.next = to
+            r.tries = 0
+            if to == r.waiting.len() { r.caught_up = true }
+            for a in acts {
+                match a {
+                    .Keep(_) => out.kept += 1
+                    .Pause(_) => { out.paused = true; out.resumed = false }
+                    .Unpause => { out.paused = false; out.resumed = true }
+                    .Resume(_) => { out.resumed = true; out.paused = false }
+                    _ => ()
+                }
+            }
+        }
+        .Err(e) => {
+            out.trouble = std.text.show(e)
+            if r.tries == 0 { std.Log.warn("The store did not take ${to - r.next} lines and is asked again: ${out.trouble}") }
+            r.tries += 1
+            // Waiting helps against a store in use, not against a line it will never take.
+            if (e is .Constraint | .ForeignKeyViolation | .UniqueViolation | .Decode) && r.tries > 3 && to > r.next {
+                let bad = r.waiting[r.next]
+                std.Log.error("This line cannot be stored and is left out: ${core.iso(bad.at)} ${bad.pilot} ${core.kind_text(bad.kind)} ${bad.units} ${bad.ore}")
+                r.next = to
+                r.tries = 1
+            }
+        }
+    }
+    out.left = r.waiting.len() - r.next
+    move out
+}
+
+/// The session under way after writing, and those that began.
+struct Wrote { session: Option<str>, began: Vec<str> = [] }
+
+fn Recorder.write(r: Recorder, acts: [core.Act]) -> Wrote needs { sql.Db } fails { sql.Error } {
+    if acts.is_empty() { return Wrote { session: r.session.clone() } }
+    sql.tx_with(.Immediate) { tx =>
+        let w = Wrote { session: r.session.clone() }
+        provide { sql.InTx(tx.id()) } { store.write_acts(mut w.session, mut w.began, acts, r.ores.known, r.files.names)? }
+        w
+    }?
+}
+
+/// EVE's time is what counts. When the newest line shows that this PC's clock differs, go by the lines.
+fn Recorder.set_clock(mut r: Recorder, ahead: i64) { r.ahead = if ahead > CLOCK_SLACK_MS || ahead < 0 - CLOCK_SLACK_MS { ahead } else { 0 } }
+
+/// Ends the session under way; the next ore begins a new one.
+pub fn Recorder.start_fresh(mut r: Recorder, now: i64) needs { sql.Db } fails { sql.Error } {
+    let rules = r.rules.clone()
+    let acts: Vec<core.Act> = []
+    rules.start_fresh(now - r.ahead, mut acts)
+    r.session = r.write(acts)?.session.clone()
+    r.rules = move rules
+}

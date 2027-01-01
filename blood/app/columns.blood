@@ -1,0 +1,196 @@
+/// Which columns the pilot table shows, in what order and how wide. The same for every pilot.
+namespace evedashboard
+
+@derive(Copy, Eq)
+enum Col { Trend, Rate, IskHour, Earned, CritChance, LastOre, Total, CritTotal, Crits, CritIsk }
+
+@derive(Copy, Eq)
+struct Column { col: Col, on_it: bool }
+
+/// How the user changes the list: show or hide a column, or move it by one place.
+@derive(Copy, Eq)
+enum Shift { Flip(u64), Up(u64), Down(u64) }
+
+/// All columns, in the usual order. The first six are shown until the user says otherwise.
+const ALL: [Col; 10] = [Col.Trend, Col.Rate, Col.IskHour, Col.Earned, Col.CritChance, Col.LastOre, Col.Total, Col.CritTotal, Col.Crits, Col.CritIsk]
+const USUAL: u64 = 6
+
+/// The name it is stored under.
+fn Col.key(c: Col) -> str {
+    match c {
+        .Trend => "last_30_minutes", .Rate => "m3_per_second", .IskHour => "isk_per_hour", .Earned => "earned", .CritChance => "crit_chance"
+        .LastOre => "last_ore", .Total => "total_m3", .CritTotal => "crit_m3", .Crits => "crit_count", .CritIsk => "crit_isk_percent"
+    }
+}
+
+/// The name in the list of columns.
+fn Col.name(c: Col) -> str {
+    match c {
+        .Trend => "Last 30 minutes", .Rate => "m³/s", .IskHour => "ISK/h", .Earned => "Earned", .CritChance => "Crit chance"
+        .LastOre => "Last ore", .Total => "Total m³", .CritTotal => "Crit m³", .Crits => "Crit count", .CritIsk => "Crit ISK %"
+    }
+}
+
+/// What stands above the column.
+fn Col.head(c: Col) -> str {
+    match c { .Trend => "Last 30 min", .CritChance => "Crit", .Total => "m³", .Crits => "Crits", .CritIsk => "Crit ISK", _ => c.name() }
+}
+
+/// How wide it is unless the user changed it, at normal text size.
+fn Col.width(c: Col) -> f32 {
+    match c { .Trend => 170.0, .Rate => 56.0, .CritChance => 48.0, .Crits => 48.0, .LastOre => 82.0, _ => 64.0 }
+}
+
+@derive(std.Json)
+struct SavedColumn { column: str, visible: bool }
+
+fn has_column(list: [Column], c: Col) -> bool {
+    for x in list { if x.col == c { return true } }
+    false
+}
+
+/// The stored list. Names nobody knows are passed over, and columns it does not mention come at the end,
+/// hidden. Text that is no list gives the usual columns.
+fn read_columns(text: str) -> Vec<Column> {
+    let out: Vec<Column> = []
+    let saved: Option<Vec<SavedColumn>> = try std.json.decode<Vec<SavedColumn>>(text)
+    if saved is .Some(list) {
+        for one in list {
+            for c in ALL { if c.key() == one.column && !has_column(out, c) { out.push(Column { col: c, on_it: one.visible }) } }
+        }
+    }
+    let nothing = out.is_empty()
+    for i in 0..ALL.len() {
+        let c = ALL[i]
+        if !has_column(out, c) { out.push(Column { col: c, on_it: nothing && i < USUAL }) }
+    }
+    move out
+}
+
+fn write_columns(list: [Column]) -> str { std.json.encode([SavedColumn { column: c.col.key(), visible: c.on_it } for c in list]) }
+
+fn shifted(list: [Column], by: Shift) -> Vec<Column> {
+    let out = list.to_vec()
+    match by {
+        .Flip(i) => if i < out.len() { out[i].on_it = !out[i].on_it }
+        .Up(i) => if i > 0 && i < out.len() { let c = out[i]; out[i] = out[i - 1]; out[i - 1] = c }
+        .Down(i) => if i + 1 < out.len() { let c = out[i]; out[i] = out[i + 1]; out[i + 1] = c }
+    }
+    move out
+}
+
+/// The columns that are shown and fit into `room`, in order. `least` is what the pilot's name needs.
+fn fitting(list: [Column], widths: [SavedWidth], room: f32, least: f32, p: Pal) -> Vec<Col> {
+    let out: Vec<Col> = []
+    let left = room - least
+    for c in list {
+        if !c.on_it { continue }
+        left -= width_in(widths, c.col.key(), c.col.width()) * p.z + COL_GAP
+        if left < 0.0 { break }
+        out.push(c.col)
+    }
+    move out
+}
+
+/// What a narrow window shows: ISK per hour, or else the first number the user picked, and the last ore.
+fn narrow_columns(list: [Column]) -> Vec<Col> {
+    let number: Option<Col> = .None
+    for c in list {
+        if !c.on_it || c.col is .Trend | .LastOre { continue }
+        if number is .None || c.col == .IskHour { number = .Some(c.col) }
+    }
+    let out: Vec<Col> = []
+    if number is .Some(c) { out.push(c) }
+    out.push(.LastOre)
+    move out
+}
+
+/// What the names' column is called among the widths.
+const NAME_KEY: str = "pilot"
+/// The least room for a pilot's name, at normal text size. The user can make it smaller.
+const NAME_ROOM: f32 = 150.0
+/// The names get this much by themselves where there is room, and more only when a name needs it.
+const NAME_USUAL: f32 = 240.0
+/// No column gets smaller or wider than this.
+const WIDTH_MIN: f32 = 40.0
+const WIDTH_MAX: f32 = 1200.0
+
+/// A width the user chose, at normal text size.
+@derive(std.Json)
+struct SavedWidth { column: str, width: f64 }
+
+/// The stored widths. Text that is no list gives none.
+fn read_widths(text: str) -> Vec<SavedWidth> {
+    let saved: Option<Vec<SavedWidth>> = try std.json.decode<Vec<SavedWidth>>(text)
+    saved ?? []
+}
+
+fn within_width(w: f32) -> f32 { if w > WIDTH_MAX { WIDTH_MAX } else if w >= WIDTH_MIN { w } else { WIDTH_MIN } }
+
+/// A column's width, or `usual` when the user never changed it.
+fn width_in(list: [SavedWidth], key: str, usual: f32) -> f32 {
+    for x in list { if x.column == key { return within_width(x.width.to_f32()) } }
+    usual
+}
+
+/// The stored widths with this one put in, as whole points.
+fn with_width(text: str, key: str, w: f32) -> str {
+    let list = read_widths(text).filter { x => x.column != key }
+    list.push(SavedWidth { column: key.clone(), width: (within_width(w) + 0.5).to_i64().to_f64() })
+    std.json.encode(list)
+}
+
+/// How a pilot table is laid out, in points on the screen.
+struct TablePlan { cols: Vec<Col>, wide: Vec<f32>, name: f32, whole: f32, spare: f32 }
+
+/// Lays the table out in `room`. `longest` is what the longest name takes. Room nobody needs stays empty at the
+/// right, so the numbers are beside the names however wide the window is. `spare` is how much a column can still grow.
+fn table_plan(list: [Column], widths: [SavedWidth], longest: f32, room: f32, narrow: bool, p: Pal) -> TablePlan {
+    let edges = EDGE + COL_GAP
+    let mine = width_in(widths, NAME_KEY, 0.0) * p.z
+    let least = if mine > 0.0 { smaller(mine, NAME_ROOM * p.z) } else { NAME_ROOM * p.z }
+    let cols = if narrow { narrow_columns(list) } else { fitting(list, widths, room - edges, least, p) }
+    let wide = [(if narrow { c.width() } else { width_in(widths, c.key(), c.width()) }) * p.z for c in cols]
+    let left = room - edges
+    for w in wide { left -= w + COL_GAP }
+    let usual = if longest > NAME_USUAL * p.z { longest } else { NAME_USUAL * p.z }
+    let name = if narrow { left } else { smaller(left, if mine > 0.0 { mine } else { usual }) }
+    TablePlan { cols: move cols, wide: move wide, name, whole: room - left + name, spare: left - least }
+}
+
+/// What the panel says under its title: whom it is for, or that the window has no room for all of them.
+fn columns_note(list: [Column], shown: u64) -> str {
+    let picked: u64 = 0
+    for c in list { if c.on_it { picked += 1 } }
+    if picked <= shown { "The same for every pilot" } else { "This window has room for the first $shown" }
+}
+
+/// The panel to choose them. `shown` is how many the table has room for. The table beside it changes as one goes.
+fn columns(s: State, mut v: ui.View<Msg>, w: f32, shown: u64, p: Pal) {
+    let list = read_columns(s.set.columns)
+    let st = v.style(ui.Style { bg: .Some(p.panel), radius: 8.0, border_w: 1.0, border: .Some(p.line) })
+    v.col("columns", ui.Box { w: .Fixed { pt: w }, gap: 0.0, style: st, pad: ui.Insets.xy(14.0, 12.0) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Show(.None))
+        v.row("h", ui.Box { h: p.px(34.0), align: .Center }) { mut v =>
+            heading(mut v, p, "t", "Columns")
+            v.space()
+            btn(mut v, p, "d", "Done", true, .Show(.None))
+        }
+        cell(mut v, p, "s", columns_note(list, shown), .Fill, 12.5, ui.FACE_REGULAR, p.dim, false)
+        v.row("w", ui.Box { h: p.px(28.0), align: .Center }) { mut v =>
+            cell(mut v, p, "t", "Drag a header line to set widths", .Fill, 12.5, ui.FACE_REGULAR, p.dim, false)
+            if !s.set.widths.is_empty() { link_btn(mut v, p, "b", "Reset", .Set(.Widths(""))) }
+        }
+        v.spacer("g", p.px(1.0), p.px(8.0))
+        for i in 0..list.len() {
+            let c = list[i]
+            rule(mut v, p, "l$i")
+            v.row("c$i", ui.Box { h: p.px(38.0), gap: 10.0, align: .Center }) { mut v =>
+                check(mut v, p, "k", c.col.name(), c.on_it, .Column(.Flip(i)))
+                cell(mut v, p, "n", c.col.name(), .Fill, 13.5, ui.FACE_REGULAR, if c.on_it { p.text } else { p.dim }, false)
+                arrow(mut v, p, "u", "Move ${c.col.name()} up", "chevron.up", i > 0, .Column(.Up(i)))
+                arrow(mut v, p, "w", "Move ${c.col.name()} down", "chevron.down", i + 1 < list.len(), .Column(.Down(i)))
+            }
+        }
+    }
+}

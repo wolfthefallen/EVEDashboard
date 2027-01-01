@@ -1,0 +1,220 @@
+/// Sessions built from old gamelogs, one for every day with mining.
+namespace core
+
+/// Splits moments into runs. A gap longer than `idle` starts a new run; a run ends `idle` after its last
+/// moment, and the last one never later than `clip`.
+pub fn clusters(times: [i64], idle: i64, clip: Option<i64>) -> Vec<Span>
+    requires idle > 0
+{
+    let out: Vec<Span> = []
+    if times.len() == 0 { return move out }
+    let sorted = [t for t in times]
+    sorted.sort_by { a, b => a.cmp(b) }
+    let start = sorted[0]
+    let last = start
+    for t in sorted {
+        if t - last > idle {
+            out.push(Span { start, stop: last + idle })
+            start = t
+        }
+        last = t
+    }
+    let end = last + idle
+    if clip is .Some(c) && end > c { end = c }
+    out.push(Span { start, stop: end })
+    move out
+}
+
+/// A session to build for one day.
+pub struct DayPlan {
+    /// The UTC day, counted from 1970-01-01, on which its first run began.
+    pub day: i64
+    pub window: Span
+    pub roster: Vec<Pilot>
+    /// Saved sessions whose stored rows are copied in.
+    pub merge: Vec<SavedSpan>
+    pub exclusions: Vec<Exclusion>
+    /// Where the day's lines are in the list it was planned from: from the first up to before the second.
+    pub from: u64
+    pub to: u64
+    /// Pilots with lines in the logs but no ore. They are not in the roster.
+    pub without_ore: Vec<i64>
+}
+
+/// The day's lines that belong to its session and to no other, in time order. `events` is the list it was
+/// planned from.
+pub fn DayPlan.lines(d: DayPlan, events: [MiningEvent]) -> Vec<MiningEvent> { [e.clone() for e in events[d.from..d.to] if !excluded(d.exclusions, e.pilot, e.at)] }
+
+/// False for a day that is exactly one saved session already: folding that in would only make a copy of it.
+pub fn DayPlan.adds(d: DayPlan, events: [MiningEvent]) -> bool {
+    if d.merge.len() != 1 { return true }
+    let s = d.merge[0]
+    for e in events[d.from..d.to] { if !(s.time.covers(e.at) && has_pilot(s.pilots, e.pilot)) && !excluded(d.exclusions, e.pilot, e.at) { return true } }
+    false
+}
+
+/// A day that gets no session, and why.
+@derive(Eq)
+pub struct DaySkip {
+    pub day: i64
+    pub reason: str
+    /// It was mined, but all of that is in saved sessions.
+    pub owned: bool
+}
+
+/// What `plan_days` found.
+pub struct DayPlans {
+    pub plans: Vec<DayPlan>
+    pub skipped: Vec<DaySkip>
+}
+
+@derive(Copy)
+struct Day {
+    day: i64
+    time: Span
+}
+
+/// Plans one session for every day with mining between the two ends of `range`. `events` must be in time
+/// order; there may be millions, so the plans only say where in it their lines are.
+///
+/// A run belongs to the day it began, also when it goes on past midnight. Ore inside a saved session of
+/// the same pilot is left out, unless `merge` is on and that session is folded into the day: then its
+/// own rows are copied. A saved session is folded into one day at most, so no ore is counted twice. One that
+/// is still under way is never folded in.
+pub fn plan_days(
+    events: [MiningEvent],
+    saved: [SavedSpan],
+    roles: Map<i64, Role>,
+    names: Map<i64, str>,
+    range: Span,
+    idle: i64,
+    merge: bool,
+) -> DayPlans
+    requires idle > 0 && range.start <= range.stop
+{
+    let first: u64 = 0
+    while first < events.len() && events[first].at < range.start { first += 1 }
+    let end = first
+    while end < events.len() && events[end].at <= range.stop { end += 1 }
+
+    // Everyone in the logs, not only those with ore: a pilot whose whole day belongs to a saved session
+    // must be found to be excluded.
+    let everyone: Vec<Pilot> = []
+    let seen: Set<i64> = Set.new()
+    for i in first..end {
+        let e = events[i]
+        if seen.contains(e.pilot) { continue }
+        seen.insert(e.pilot)
+        everyone.push(Pilot { id: e.pilot, name: names.lookup(e.pilot) ?? "${e.pilot}", role: roles.lookup(e.pilot) ?? .Miner })
+    }
+
+    let days = days_of(events[first..end], idle)
+    let owners: Vec<Option<i64>> = [if merge && !s.open { owner_of(s, days) } else { .None } for s in saved]
+    let out = DayPlans { plans: [], skipped: [] }
+    let next = first
+    for d in days {
+        // The days do not overlap and the events are in order, so each day is the next stretch of them.
+        let from = next
+        while next < end && events[next].at <= d.time.stop { next += 1 }
+        let folded: Vec<SavedSpan> = []
+        let others: Vec<SavedSpan> = []
+        for i in 0..saved.len() {
+            if owners[i] is .Some(day) && day == d.day { folded.push(saved[i].clone()) } else { others.push(saved[i].clone()) }
+        }
+        let declined = [o.session.clone() for o in overlaps(everyone, others, d.time)]
+        let taken = exclusions(everyone, declined, d.time)
+
+        let known: Set<i64> = Set.new()
+        let without_ore: Vec<i64> = []
+        let last: Option<i64> = .None
+        let miners: Set<i64> = Set.new()
+        let ore_times: Vec<i64> = []
+        let had_ore = false
+        for i in from..next {
+            let e = events[i]
+            if is_ore(e.kind) { had_ore = true }
+            if excluded(taken, e.pilot, e.at) { continue }
+            if is_ore(e.kind) {
+                miners.insert(e.pilot)
+                ore_times.push(e.at)
+            }
+            if !known.contains(e.pilot) { known.insert(e.pilot); without_ore.push(e.pilot) }
+            last = .Some(e.at)
+        }
+
+        let roster = roster_of(everyone, miners, folded)
+        if roster.len() == 0 {
+            out.skipped.push(DaySkip { day: d.day, reason: skip_reason(had_ore, declined), owned: had_ore })
+            continue
+        }
+
+        // Taken from the ore that is left, so a day whose beginning belongs to another session does not
+        // start in dead air.
+        let runs = clusters(ore_times, idle, .None)
+        let window = if runs.len() > 0 { Span { start: runs[0].start, stop: runs[runs.len() - 1].stop } } else { d.time }
+        if last is .Some(at) && at > window.stop { window.stop = at }
+        for s in folded {
+            if s.time.start < window.start { window.start = s.time.start }
+            if s.time.stop > window.stop { window.stop = s.time.stop }
+        }
+        without_ore = without_ore.filter { x => !miners.contains(x) }
+        without_ore.sort_by { a, b => a.cmp(b) }
+        out.plans.push(DayPlan {
+            day: d.day
+            window
+            roster: move roster
+            merge: move folded
+            exclusions: move taken
+            from, to: next
+            without_ore: move without_ore
+        })
+    }
+    move out
+}
+
+/// The runs of all pilots together, put into the days they began on.
+fn days_of(found: [MiningEvent], idle: i64) -> Vec<Day> {
+    let out: Vec<Day> = []
+    for run in clusters([e.at for e in found], idle, .None) {
+        let day = day_number(run.start)
+        if out.len() > 0 && out[out.len() - 1].day == day {
+            out[out.len() - 1].time.stop = run.stop
+        } else {
+            out.push(Day { day, time: run })
+        }
+    }
+    move out
+}
+
+/// The one day a saved session is folded into: the day whose mining it began in, or else the day it
+/// began on.
+fn owner_of(s: SavedSpan, days: [Day]) -> Option<i64> {
+    for d in days { if d.time.covers(s.time.start) { return .Some(d.day) } }
+    for d in days { if d.day == day_number(s.time.start) { return .Some(d.day) } }
+    .None
+}
+
+/// True when that moment of that pilot belongs to another session.
+pub fn excluded(taken: [Exclusion], pilot: i64, at: i64) -> bool {
+    for x in taken { if x.pilot == pilot && x.time.covers(at) { return true } }
+    false
+}
+
+/// Everyone from the folded-in sessions, in the role they had there, and everyone else with ore.
+fn roster_of(everyone: [Pilot], miners: Set<i64>, folded: [SavedSpan]) -> Vec<Pilot> {
+    let out: Vec<Pilot> = []
+    for s in folded { for p in s.pilots { if !has_pilot(out, p.id) { out.push(p.clone()) } } }
+    for p in everyone { if miners.contains(p.id) && !has_pilot(out, p.id) { out.push(p.clone()) } }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    move out
+}
+
+fn skip_reason(had_ore: bool, declined: [SavedSpan]) -> str {
+    if !had_ore { return "the logs hold activity but no ore was mined" }
+    let names: Vec<str> = []
+    for s in declined {
+        let quoted = "'${s.name}'"
+        if !names.contains(quoted) { names.push(move quoted) }
+    }
+    "every pilot's mining that day already belongs to ${std.text.join(names, ", ")}"
+}

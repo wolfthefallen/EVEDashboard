@@ -1,0 +1,57 @@
+/// Which price counts.
+namespace core
+
+/// The price the user values ore at.
+@derive(Copy, Eq)
+pub enum PriceMode {
+    /// The highest buy order: what selling right now brings.
+    Buy
+    /// The lowest sell order: what buying it would cost.
+    Sell
+    /// Halfway between the two.
+    Split
+}
+
+/// Who is asked for prices.
+@derive(Copy, Eq)
+pub enum PriceSource {
+    /// GoonMetrics, which also knows player structures.
+    GoonMetrics
+    /// CCP's own public API.
+    Esi
+}
+
+/// One item's price at one station. Nothing means the market had no such order.
+@derive(Copy, Eq)
+pub struct Price {
+    pub type_id: i64
+    pub station: i64
+    pub buy: Option<f64> = .None
+    pub sell: Option<f64> = .None
+}
+
+/// The price of one unit, or nothing when there is none for this mode. Split falls back to whichever
+/// side exists.
+pub fn pick_price(buy: Option<f64>, sell: Option<f64>, mode: PriceMode) -> Option<f64> {
+    match mode {
+        .Buy => buy
+        .Sell => sell
+        .Split => {
+            let .Some(b) = buy else { return sell }
+            let .Some(s) = sell else { return buy }
+            .Some((b + s) / 2.0)
+        }
+    }
+}
+
+/// True for a real price. None and 0 both mean there is no price.
+pub fn usable_price(p: Option<f64>) -> bool { p is .Some(v) && v > 0.0 }
+
+/// True when the pair answers this mode, so nothing needs fetching. Split is content with either side.
+pub fn price_covers(buy: Option<f64>, sell: Option<f64>, mode: PriceMode) -> bool {
+    match mode {
+        .Buy => usable_price(buy)
+        .Sell => usable_price(sell)
+        .Split => usable_price(buy) || usable_price(sell)
+    }
+}

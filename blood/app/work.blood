@@ -1,0 +1,430 @@
+/// The background work: one task owns the store and records mining, others use the network. They talk to the windows only through channels, so a window that is being dragged, which
+/// stops the drawing loop, never stops them.
+namespace evedashboard
+
+/// What the windows ask of the store task.
+enum Order {
+    Quit
+    Retry
+    CopyFrom(str)
+    Open(str)
+    Place(SavedPlace)
+    /// Whether any window is open.
+    Shown(bool)
+    Prices(Priced)
+    NewGameData
+    Change(store.Change)
+    StartFresh
+    UseFolder(str)
+    LookAgain
+    AddStation(store.Station)
+    DropStation(i64)
+    CheckData
+    Work(Work)
+}
+
+@derive(Copy)
+struct SavedPlace { win: Win, at: store.Geometry }
+
+/// What the background work tells the windows.
+enum News {
+    /// Whether there is a store, and why not when more is known.
+    Store(Store, str)
+    Bar(Bar)
+    BarGone(BarKind)
+    /// The list, and how many of it still wait for their totals.
+    Sessions(Vec<SessionRow>, u64)
+    Totals(Totals)
+    Live(Detail)
+    Opened(Detail)
+    Watch(Watch)
+    /// All stations, and why the last change to them was refused.
+    Stations(Vec<store.Station>, str)
+    Settings(store.Settings)
+    /// What checking the data found.
+    Data(str)
+    Version(Newest)
+    Haul(HaulNews)
+    Past(PastNews)
+    /// A session that was just made or imported.
+    Show(str)
+    /// The minerals in each of `core.ROCKS`.
+    Rocks(Vec<str>)
+}
+
+/// What one session comes to, its ores' names for searching, and how many sessions still wait.
+struct Totals { id: str, total: reporting.Total, ores: str, left: u64 }
+
+/// What is read before any window opens, so that it opens in its place and in its colours.
+struct Places { at: Vec<Option<store.Geometry>> = [], settings: store.Settings = store.Settings {} }
+
+const LOOK_EVERY_MS: u64 = 250
+/// The same with no window open.
+const LOOK_HIDDEN_MS: u64 = 1000
+/// How often Live's figures are worked out: when something was mined, and when nothing was. In between the
+/// screen only advances the clock.
+const LIVE_EVERY_MS: u64 = 1000
+const LIVE_STILL_MS: u64 = 15_000
+/// How often the icon's line gets a new ISK per hour while no window is open.
+const RATE_HIDDEN_MS: u64 = 30_000
+
+/// Wrong or missing listener only means the windows have already gone.
+fn tell(news: std.sync.Channel<News>, move n: News) { let _ = news.send(move n) }
+
+fn Win.key(w: Win) -> str { match w { .Main => "window_geometry", .Sessions => "reports_window_geometry", .Sell => "sell_window_geometry", .Crystals => "crystal_diagram_window_geometry" } }
+
+fn why(e: sql.Error) -> str { std.text.show(e) }
+
+/// Puts the game data in place, looks for newer data, and for a newer version of the app: at the start and
+/// then once a day, because the app may run for weeks. None of it holds up the windows, and none of it can stop the app.
+fn refresh_task(dir: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>, stop: std.sync.Channel<bool>) needs { core.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log, winhost.Native } {
+    let path = game_path(dir)
+    let ready = try sde.ensure_file(path, winhost.asset(.GameData))
+    if ready is .Err(e) { std.Log.error("The game data could not be put in place: ${std.text.show(e.kind)}") }
+    tell_rocks(dir, news)
+    let due: i64 = 0
+    loop {
+        let now = wall_ms()
+        if now >= due {
+            due = now + core.DAY_MS
+            if sde.update(path, now) is .Newer { let _ = orders.send(.NewGameData); tell_rocks(dir, news) }
+            tell(news, .Version(newest_release(VERSION)))
+        }
+        // Looking at the clock now and then also works for a PC that sleeps at night.
+        match stop.recv_timeout(600_000_000_000) {
+            .Err(.Timeout) => ()
+            _ => return
+        }
+    }
+}
+
+/// Tells what is in the ores of the Crystals page.
+fn tell_rocks(dir: str, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    match move (try read_game(dir)) {
+        .Ok(game) => tell(news, .Rocks(core.minerals_of(game)))
+        .Err(x) => std.Log.warn("The minerals of the ores cannot be read: ${why(x)}")
+    }
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// A file that is there only while the app runs. Finding it at the start means the last run did not end well.
+fn mark_running(dir: str, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.Log } {
+    let path = std.path.join(dir, "running")
+    let left = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if left {
+        std.Log.warn("The last run did not end properly.")
+        tell(news, .Bar(Bar { kind: .Crash, text: "EVE Dashboard did not close properly last time. Nothing is lost.", short: "It did not close properly last time" }))
+    }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(core.iso(wall_ms()))) catch { std.sys.IoError { kind, .. } => std.Log.warn("$path could not be written: ${std.text.show(kind)}") }
+}
+
+fn unmark_running(dir: str) needs { std.sys.Fs, std.Log } {
+    let path = std.path.join(dir, "running")
+    std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => std.Log.warn("$path could not be removed: ${std.text.show(kind)}") }
+}
+
+/// What the windows know and are: whether they got their places, and whether any is open.
+@derive(Copy)
+struct Front { told: bool, shown: bool }
+
+/// Owns the store until told to quit or Windows shuts down. Every way of not having one ends in a state the
+/// user can act on.
+fn store_task(at: Start, orders: std.sync.Channel<Order>, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>, places: std.sync.Channel<Places>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.Log, winhost.Native } {
+    mark_running(at.dir, news)
+    keep_store(at, orders, asks, past, news, places)
+    unmark_running(at.dir)
+    winhost.all_saved()
+}
+
+fn keep_store(at: Start, orders: std.sync.Channel<Order>, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>, places: std.sync.Channel<Places>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.Log, winhost.Native } {
+    let path = std.path.join(at.dir, "session.sqlite")
+    let front = Front { told: false, shown: !at.background }
+    loop {
+        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        // The first start takes over what the old app saved. Without any, the store begins empty.
+        let old = std.sys.Fs.exists(at.old) catch { std.sys.IoError { .. } => false }
+        if there || !old || copy_old(at, path, news) {
+            let ended = try {
+                let made = store.prepare(path, winhost.disk_free(at.dir))?
+                if !made.backup.is_empty() {
+                    std.Log.info("The data was backed up to ${shown_path(made.backup)}.")
+                    tell(news, .Bar(Bar { kind: .Note, text: "Your data was backed up first, to ${shown_path(made.backup)}", short: "Your data was backed up first" }))
+                }
+                store.ready_index(path)?
+                provide { sql.sqlite.Open(path, trusted: true, busy_ms: store.WAIT_MS) } { with_store(at, mut front, orders, asks, past, news, places)? }
+            } catch {
+                sql.Error.Busy => refused(news, .Busy, "The store is in use by another program.")
+                sql.Error.Timeout => refused(news, .Busy, "The store is in use by another program.")
+                sql.Error.Connection => refused(news, .Busy, "The store cannot be opened now.")
+                store.Refused { reason } => refused(news, .Broken, reason)
+                std.sys.IoError { kind, .. } => refused(news, .Broken, "The file could not be read: ${std.text.show(kind)}.")
+                e => {
+                    std.Log.error("Opening the store gave ${why(e)}.")
+                    refused(news, .Broken, "The file ${shown_path(path)} is damaged, or it is something else. Backups end in .bak and are in the same folder.")
+                }
+            }
+            if ended { return }
+        }
+        if !front.told { let _ = places.send(Places {}); front.told = true }
+        if !wait_for_store(at, path, mut front, orders, news) { return }
+    }
+}
+
+/// A path as Windows writes it.
+fn shown_path(path: str) -> str { std.text.replace(path, "/", "\\") }
+
+/// Tells why there is no store. Always `false`: the work is not at its end.
+fn refused(news: std.sync.Channel<News>, st: Store, reason: str) -> bool needs { std.Log } {
+    std.Log.warn(reason)
+    tell(news, .Store(st, reason.clone()))
+    false
+}
+
+/// Copies the old app's store, and its choice of gamelog folder. False when that did not work.
+fn copy_old(at: Start, path: str, news: std.sync.Channel<News>) -> bool needs { std.sys.Fs, std.Log } {
+    tell(news, .Store(.Copying, ""))
+    let problem = store.copy_store(at.old, path) catch { std.sys.IoError { kind, .. } => "The copy failed: ${std.text.show(kind)}" }
+    if problem.is_empty() {
+        let from = config_path(std.path.parent(at.old) ?? ".")
+        let to = config_path(at.dir)
+        let copied = try { if std.sys.Fs.exists(from)? && !std.sys.Fs.exists(to)? { let _ = std.sys.Fs.copy_file(from, to)? } }
+        if copied is .Err(e) { std.Log.warn("The choice of gamelog folder was not taken over: ${std.text.show(e.kind)}") }
+        return true
+    }
+    refused(news, .Missing, problem)
+}
+
+/// How long to wait before trying the store again without being asked.
+const STORE_RETRY_MS: u64 = 15_000
+
+/// Without a store: waits for a reason to try again, or a little while. `false` means quit.
+fn wait_for_store(at: Start, path: str, mut front: Front, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) -> bool needs { std.sys.Fs, std.sys.Clock, std.Log, winhost.Native } {
+    let since = std.time.Timer.start()
+    loop {
+        match orders.recv_timeout(LOOK_EVERY_MS * 1_000_000) {
+            .Ok(o) => match o {
+                .Quit => return false
+                .Retry => return true
+                .CopyFrom(_) => if copy_old(at, path, news) { return true }
+                .Shown(is) => front.shown = is
+                _ => ()
+            }
+            .Err(.Timeout) => ()
+            .Err(.Closed) => return false
+        }
+        if winhost.is_shutting_down() { return false }
+        if since.elapsed_ms() >= STORE_RETRY_MS { return true }
+    }
+}
+
+/// What the task remembers between two rounds while the store is open.
+struct Round {
+    /// The newest session that counts, or empty.
+    newest: str = ""
+    /// The sessions whose totals are to be worked out, and how many of them are done.
+    todo: Vec<str> = []
+    next: u64 = 0
+    /// Sessions whose totals the windows have.
+    known: Map<str, bool> = Map.new()
+    /// The list has to be read again.
+    stale: bool = true
+    /// The session on the Sessions page, and whether it still has to be read.
+    open: str = ""
+    wanted: bool = false
+    /// What has been read of the session on Live.
+    tally: store.Tally = store.Tally {}
+    /// The figures on Live are no longer right.
+    dirty: bool = true
+    figures_at: u64 = 0
+    look_at: u64 = 0
+    watch: Watch = Watch {}
+    /// Work that waits until the app has caught up.
+    waiting: Vec<Work> = []
+    /// The session to show once the windows have it in their list.
+    show: str = ""
+    /// What building from gamelogs has made so far.
+    result: PastResult = PastResult {}
+    made: Vec<str> = []
+}
+
+/// The store is open: answer orders, record mining, and while a window is open fill in the list and keep
+/// Live's figures right. `true` means quit.
+fn with_store(at: Start, mut front: Front, orders: std.sync.Channel<Order>, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>, places: std.sync.Channel<Places>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } fails { sql.Error } {
+    let engine = Engine.new(at.dir, at.logs)?
+    if !front.told {
+        let _ = places.send(Places { at: read_places()?, settings: engine.settings.clone() })
+        front.told = true
+    } else { tell(news, .Settings(engine.settings.clone())) }
+    let r = Round {}
+    let since = std.time.Timer.start()
+    tell(news, .Stations(store.stations()?, ""))
+    tell(news, .Store(.Open, ""))
+    loop {
+        // While there is something to catch up with there is no waiting, only a glance at the orders.
+        let busy = front.shown && (r.stale || r.next < r.todo.len())
+        let passed = since.elapsed_ms()
+        let wait: u64 = if busy || r.wanted || r.look_at <= passed { 0 } else { r.look_at - passed }
+        let got = orders.recv_timeout(wait * 1_000_000)
+        match move got {
+            .Ok(o) => match move o {
+                .Quit => { engine.finish(wall_ms(), asks, news); return true }
+                other => obey(move other, mut engine, mut r, mut front, asks, past, news)?
+            }
+            .Err(e) => if e is .Closed { return true } else if r.wanted {
+                // Read only once no newer order waits, so that holding down an arrow key does not read every session on the way.
+                r.wanted = false
+                tell(news, .Opened(detail(r.open, engine.game, engine.settings, wall_ms() - engine.watch.ahead)?))
+            }
+        }
+        if winhost.is_shutting_down() { engine.finish(wall_ms(), asks, news); return true }
+        let now = since.elapsed_ms()
+        if now >= r.look_at {
+            let seen = engine.look(wall_ms(), asks, news)?
+            r.look_at = if seen.more { 0 } else { now + (if front.shown { LOOK_EVERY_MS } else { LOOK_HIDDEN_MS }) }
+            if seen.changed { r.stale = true }
+            if seen.fresh { r.dirty = true }
+        }
+        if !r.waiting.is_empty() && engine.settled() { for w in move std.mem.replace(mut r.waiting, []) { engine.work(move w, mut r, asks, past, news) } }
+        if front.shown && !r.stale && !r.wanted && r.next < r.todo.len() { next_totals(engine, mut r, news)? }
+        if front.shown && (r.stale || !r.show.is_empty()) { read_list(mut r, news)? }
+        figures(mut engine, mut r, front.shown, now, news)?
+        let w = engine.report(wall_ms(), front.shown)
+        if w != r.watch { r.watch = w.clone(); tell(news, .Watch(move w)) }
+    }
+}
+
+fn read_list(mut r: Round, news: std.sync.Channel<News>) needs { sql.Db } fails { sql.Error } {
+    let list = reporting.list_sessions()?
+    r.newest = ""
+    for x in list { if !x.archived { r.newest = x.id.clone(); break } }
+    r.todo = [x.id.clone() for x in list if !r.known.contains(x.id)]
+    r.next = 0
+    r.stale = false
+    r.dirty = true
+    r.tally = store.Tally {}
+    tell(news, .Sessions([row_from(x) for x in list], r.todo.len()))
+    if !r.show.is_empty() { tell(news, .Show(std.mem.replace(mut r.show, ""))) }
+}
+
+fn row_from(x: reporting.Listed) -> SessionRow {
+    let at = if x.start > 0 { core.iso(x.start) } else { "" }
+    let day = core.day_of(at)
+    let month = core.month_of(at)
+    let hay = std.text.lower("${x.name} $day $month ${x.who}")
+    SessionRow { id: x.id.clone(), name: x.name.clone(), start: x.start, day: move day, month: move month, pilots: x.pilots, archived: x.archived, into: x.merged_into.clone(), hay: move hay }
+}
+
+fn next_totals(e: Engine, mut r: Round, news: std.sync.Channel<News>) needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let id = r.todo[r.next].clone()
+    r.next += 1
+    let t = reporting.total_of(priced(id, e.game, e.settings, wall_ms() - e.watch.ahead)?)
+    let ores = std.text.join([std.text.lower(ore_name(e.game, o)) for o in t.ores], " ")
+    // The one under way goes on growing. Its totals come with Live's figures.
+    if id != r.watch.session { let _ = r.known.insert(id.clone(), true) }
+    tell(news, .Totals(Totals { id: move id, total: move t, ores: move ores, left: r.todo.len() - r.next }))
+}
+
+fn ore_name(game: core.GameData, id: i64) -> str { if game.ore(id) is .Some(o) { o.name.clone() } else { "" } }
+
+fn read_places() -> Vec<Option<store.Geometry>> needs { sql.Db, std.Log } fails { sql.Error } {
+    let out: Vec<Option<store.Geometry>> = [store.load_place(Win.key(.Main))?]
+    for i in 0..LOOSE.len() { out.push(store.load_place(LOOSE[i].key())?) }
+    move out
+}
+
+/// Nothing is worth any more what it was: works out every session anew, and the one on the Sessions page.
+fn revalue(mut r: Round) {
+    r.known = Map.new()
+    r.stale = true
+    r.dirty = true
+    r.figures_at = 0
+    r.wanted = !r.open.is_empty()
+}
+
+/// Works out the figures of the session under way, or without one of the newest, when they are due.
+fn figures(mut e: Engine, mut r: Round, shown: bool, now: u64, news: std.sync.Channel<News>) needs { sql.Db, std.sys.Clock, std.Log } fails { sql.Error } {
+    let under_way = !r.watch.session.is_empty()
+    let every = if !shown { RATE_HIDDEN_MS } else if r.dirty { LIVE_EVERY_MS } else { LIVE_STILL_MS }
+    if now < r.figures_at + every { return }
+    // Without a window only the icon's line needs a figure, and only while somebody mines.
+    if !shown && r.watch.doing != .Mining { return }
+    if !r.dirty && r.watch.doing != .Mining { return }
+    r.figures_at = now
+    r.dirty = false
+    let id = if under_way { r.watch.session.clone() } else { r.newest.clone() }
+    let eve = wall_ms() - e.watch.ahead
+    if r.tally.id != id { r.tally = store.Tally.new(id, true) }
+    if shown {
+        let d = detail_from(mut r.tally, e.game, e.settings, eve)?
+        if under_way { e.watch.isk_hour = core.per_hour(d.stats.worth.isk, d.stats.active) }
+        tell(news, .Live(move d))
+    } else {
+        r.tally.read()?
+        let s = reporting.session_from(r.tally, e.game, e.settings.price_mode, e.settings.refining_yield, eve)?
+        e.watch.isk_hour = core.per_hour(s.worth.isk, s.active)
+    }
+}
+
+/// Carries out one thing the windows, or the tasks that use the network, ask for.
+fn obey(move o: Order, mut e: Engine, mut r: Round, mut front: Front, asks: std.sync.Channel<Ask>, past: std.sync.Channel<PastAsk>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, sql.Db, std.Log, winhost.Native } fails { sql.Error } {
+    let now = wall_ms()
+    match move o {
+        .Quit => ()
+        .Retry => ()
+        .CopyFrom(_) => ()
+        .Open(id) => { r.open = id.clone(); r.wanted = true }
+        // A window's place is not worth losing the store over.
+        .Place(p) => store.save_place(p.win.key(), p.at) catch { x => std.Log.warn("The window's place was not saved: ${why(x)}") }
+        .Shown(is) => { front.shown = is; r.dirty = true; r.figures_at = 0; r.look_at = 0 }
+        .Prices(p) => {
+            e.priced(p, now)
+            r.dirty = true
+            match p.whom {
+                .Past => revalue(mut r)
+                .Session { id, .. } => if id != r.watch.session { let _ = r.known.remove(id); r.stale = true }
+                _ => ()
+            }
+        }
+        .NewGameData => { e.renew(); revalue(mut r) }
+        .Change(c) => {
+            let done = try e.change(c.clone(), now, asks)
+            if done is .Err(x) {
+                std.Log.warn("A setting was not saved: ${why(x)}")
+                tell(news, .Bar(Bar { kind: .Note, text: "That setting was not saved: ${why(x)}. Please try again." }))
+                tell(news, .Settings(e.settings.clone()))
+            }
+            // Only these change what a session is worth.
+            if c is .PriceMode(_) | .RefiningYield(_) { revalue(mut r) }
+        }
+        .StartFresh => { e.start_fresh(now, news); r.dirty = true; r.figures_at = 0 }
+        .UseFolder(f) => { e.use_folder(f, now, asks, news); r.look_at = 0 }
+        .LookAgain => { e.restart(); r.look_at = 0 }
+        .AddStation(st) => {
+            let made = try store.add_station(st)
+            tell_stations(if made is .Err(x) { if x is .UniqueViolation { "A station with that ID is in the list already." } else { "It was not added: ${why(x)}." } } else { "" }, news)?
+        }
+        .DropStation(id) => {
+            // Prices from it keep it in the list, because sessions are valued with them.
+            let gone = try store.remove_station(id)
+            tell_stations(if gone is .Err(x) { if x is .ForeignKeyViolation { "It stays: some of your sessions use its prices." } else { "It was not removed: ${why(x)}." } } else { "" }, news)?
+            if gone is .Ok(_) && e.settings.station == id {
+                e.change(.Station(store.JITA), now, asks)?
+                tell(news, .Settings(e.settings.clone()))
+            }
+        }
+        .CheckData => tell(news, .Data(check_data()?))
+        .Work(w) => if w.waits() && !e.settled() { r.waiting.push(move w) } else { e.work(move w, mut r, asks, past, news) }
+    }
+}
+
+fn tell_stations(note: str, news: std.sync.Channel<News>) needs { sql.Db } fails { sql.Error } { tell(news, .Stations(store.stations()?, note.clone())) }
+
+/// Has SQLite read every page of the store, and says in one line what came of it.
+fn check_data() -> str needs { sql.Db, std.Log } fails { sql.Error } {
+    let found = sql.column<str>(sql"PRAGMA integrity_check")?
+    let n = sql"SELECT count(*) FROM session".scalar<i64>()?
+    if found.len() == 1 && found[0] == "ok" { return "Everything is fine. ${core.some_of(n.to_u64(), "session")}." }
+    for line in found { std.Log.error("Damage in the store: $line") }
+    "Something is damaged. The log says what."
+}

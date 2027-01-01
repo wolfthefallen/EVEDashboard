@@ -1,0 +1,140 @@
+namespace core
+
+/// 31 December 2026, a Thursday.
+fn on_day(clock: str) -> i64 {
+    let day = if clock.starts_with("+") { 1i64 } else { 0 }
+    let b = std.bytes.of_str(clock)
+    let from = day.to_u64()
+    let hour = digits(b, from, from + 2) ?? 0
+    let minute = digits(b, from + 3, from + 5) ?? 0
+    (moment(2026, 12, 31, hour, minute, 0) ?? 0) + day * DAY_MS
+}
+
+fn clock_text(at: i64) -> str {
+    let s = iso(at)
+    "${if s.starts_with("2026-12-31") { "" } else { "+" }}${s[11..16]}"
+}
+
+/// `18:00` is ore of pilot 1, `18:00/2` of pilot 2, `18:00r` residue, `18:00?` an ore nobody knows, `18:00c`
+/// only the clock, and `18:00!` Start fresh. `+` is the next day.
+fn play_words(mut m: Machine, words: str) -> str {
+    let out: Vec<Act> = []
+    for w in std.text.split(words, " ") {
+        let at = on_day(w[0..if w.starts_with("+") { 6u64 } else { 5 }])
+        let pilot = if w.contains("/2") { 2i64 } else { 1 }
+        if w.ends_with("c") { m.clock(at, mut out); continue }
+        if w.ends_with("!") { m.start_fresh(at, mut out); continue }
+        let residue = w.ends_with("r")
+        m.take(MiningEvent { kind: if residue { .Residue } else { .Tick }, at, pilot, ore: "", type_id: if residue || w.ends_with("?") { .None } else { .Some(1230) }, units: 10 }, mut out)
+    }
+    std.text.join([act_text(a) for a in out], " ")
+}
+
+fn act_text(a: Act) -> str {
+    match a {
+        .Begin(at) => "begin ${clock_text(at)}"
+        .Join(p) => "join $p"
+        .Keep(e) => "${if e.kind is .Residue { "residue" } else { "ore" }} ${clock_text(e.at)}"
+        .Pause(at) => "pause ${clock_text(at)}"
+        .Resume(at) => "resume ${clock_text(at)}"
+        .Unpause => "unpause"
+        .End => "end"
+        .Cut(at) => "cut ${clock_text(at)}"
+    }
+}
+
+fn five() -> Machine { Machine { idle: 5 * MINUTE_MS } }
+
+fn story(words: str) -> str {
+    let m = five()
+    play_words(mut m, words)
+}
+
+test "the first ore of anyone begins a session, residue does not" {
+    assert story("18:00r 18:01 18:02/2") == "begin 18:01 join 1 ore 18:01 join 2 ore 18:02"
+}
+
+test "a gap longer than the pause time is a pause, one just as long is not" {
+    assert story("18:00 18:05 18:11") == "begin 18:00 join 1 ore 18:00 ore 18:05 pause 18:10 resume 18:11 ore 18:11"
+}
+
+test "the pause begins at the last ore plus the pause time, whenever it is noticed" {
+    assert story("18:00 18:05c 18:06c 18:07c 18:20") == "begin 18:00 join 1 ore 18:00 pause 18:05 resume 18:20 ore 18:20"
+    assert story("18:00 18:20") == "begin 18:00 join 1 ore 18:00 pause 18:05 resume 18:20 ore 18:20"
+}
+
+test "one pilot who mines keeps the session running for all" {
+    assert !story("18:00 18:04/2 18:08/2 18:12").contains("pause")
+}
+
+test "residue counts for nothing, and is only kept while the session runs" {
+    assert story("18:00 18:04r 18:06r 18:20r 18:21/2r") == "begin 18:00 join 1 ore 18:00 residue 18:04 pause 18:05"
+    // Not from a pilot who has mined nothing.
+    assert story("18:00 18:01/2r 18:02/2 18:03/2r") == "begin 18:00 join 1 ore 18:00 join 2 ore 18:02 residue 18:03"
+}
+
+test "an ore nobody knows is passed over" {
+    assert story("17:00? 18:00 18:04? 18:08") == "begin 18:00 join 1 ore 18:00 pause 18:05 resume 18:08 ore 18:08"
+}
+
+test "a late line is kept and moves nothing" {
+    assert story("18:00 18:30 18:01/2") == "begin 18:00 join 1 ore 18:00 pause 18:05 resume 18:30 ore 18:30 join 2 ore 18:01"
+}
+
+test "a pause noticed too early is taken back" {
+    assert story("18:00 18:06c 18:04") == "begin 18:00 join 1 ore 18:00 pause 18:05 unpause ore 18:04"
+    let m = five()
+    let _ = play_words(mut m, "18:00 18:06c 18:04 18:09")
+    assert m.now is .Some(u) && u.paused is .None && u.last == on_day("18:09")
+}
+
+/// The example table: when each session begins and where it ends.
+fn sessions_of(words: str) -> str {
+    let parts = std.text.split(story(words), "begin ")
+    std.text.join([std.text.split(p, " ")[0].clone() for p in parts[1..]], " ")
+}
+
+/// Ore every four minutes from the first moment to the last.
+fn mining(from: str, to: str) -> str {
+    let out: Vec<str> = []
+    let at = on_day(from)
+    while at <= on_day(to) { out.push(clock_text(at)); at += 4 * MINUTE_MS }
+    std.text.join(out, " ")
+}
+
+test "the example table" {
+    assert sessions_of("${mining("18:00", "20:00")} ${mining("21:00", "23:30")}") == "18:00"
+    assert sessions_of(mining("22:30", "+02:00")) == "22:30"
+    assert sessions_of("${mining("22:30", "23:55")} ${mining("+00:10", "+02:00")}") == "22:30 +00:10"
+    assert sessions_of("${mining("22:30", "+01:00")} ${mining("+01:15", "+02:00")}") == "22:30 +01:15"
+    assert sessions_of("${mining("12:00", "13:00")} 13:01! ${mining("13:05", "14:00")}") == "12:00 13:05"
+}
+
+test "a session ends when it is paused and its day is over, not before" {
+    assert story("23:50 23:56c +00:01c +00:02c") == "begin 23:50 join 1 ore 23:50 pause 23:55 end"
+    assert !story("23:58 +00:02c").contains("end")
+    // The first ore of the next day does the same when nobody was looking.
+    assert story("23:50 +00:10") == "begin 23:50 join 1 ore 23:50 pause 23:55 end begin +00:10 join 1 ore +00:10"
+    // Ore of the old day that comes in just after midnight still belongs to it.
+    assert story("23:50 +00:01c 23:59").ends_with("resume 23:59 ore 23:59")
+}
+
+test "Start fresh stops a run now, and a pause where it began" {
+    assert story("18:00 18:02!") == "begin 18:00 join 1 ore 18:00 cut 18:02"
+    assert story("18:00 18:30c 18:31!") == "begin 18:00 join 1 ore 18:00 pause 18:05 end"
+    assert story("18:00!") == ""
+}
+
+test "looking every minute or never gives the same session" {
+    let ore = "22:30 22:34/2 22:41 22:50 22:54 23:40/2 23:58 +00:01 +00:30 +00:33/2"
+    let with_clock: Vec<str> = []
+    let words = std.text.split(ore, " ")
+    for i in 0..words.len() {
+        with_clock.push(words[i].clone())
+        if i + 1 < words.len() {
+            let at = on_day(std.text.split(words[i], "/")[0]) + MINUTE_MS
+            while at < on_day(std.text.split(words[i + 1], "/")[0]) { with_clock.push("${clock_text(at)}c"); at += MINUTE_MS }
+        }
+    }
+    assert story(std.text.join(with_clock, " ")) == story(ore)
+}

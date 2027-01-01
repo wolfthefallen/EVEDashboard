@@ -1,0 +1,177 @@
+/// Makes a session of the past out of ore from old gamelogs and of sessions that are saved already.
+namespace sessionio
+
+/// A session to make. The sessions in `merge` go into it with their own rows; `exclusions` is time that
+/// belongs to others.
+pub struct Request {
+    pub name: str
+    pub notes: Option<str> = .None
+    pub window: core.Span
+    pub roster: Vec<core.Pilot>
+    pub events: Vec<core.MiningEvent> = []
+    pub merge: Vec<str> = []
+    pub exclusions: Vec<core.Exclusion> = []
+    pub idle_minutes: i64
+}
+
+/// What was made of it. Its window is wider than asked for when a session in it was longer.
+@derive(Eq)
+pub struct Built {
+    pub id: str
+    pub name: str
+    pub window: core.Span
+    /// Rows taken over from saved sessions, and rows from the gamelogs.
+    pub copied: u64 = 0
+    pub parsed: u64 = 0
+    /// Lines left out: another session has them, nobody knows the ore, or the pilot is not in the session.
+    pub owned: u64 = 0
+    pub unknown: u64 = 0
+    pub strangers: u64 = 0
+    /// The sessions that went into it and are archived now.
+    pub archived: Vec<str> = []
+}
+
+/// A saved session that goes into a new one.
+struct Source { id: str, time: core.Span, runs: Vec<core.Span>, pilots: Vec<i64> }
+
+@derive(sql.Row)
+struct TimeRow { start: str, stop: Option<str>, pause: i64 }
+
+/// Makes the session, all of it or nothing.
+pub fn build(r: Request, game: core.GameData) -> Built needs { sql.Db } fails { sql.Error, store.Refused } {
+    if r.name.trim().is_empty() { fail store.Refused { reason: "A session needs a name." } }
+    if r.roster.is_empty() { fail store.Refused { reason: "There is nobody to put into the session." } }
+    if r.window.stop < r.window.start { fail store.Refused { reason: "The session would end before it begins." } }
+    if r.idle_minutes < 1 || r.idle_minutes > store.IDLE_MAX { fail store.Refused { reason: "The pause setting must be 1 to ${store.IDLE_MAX} minutes." } }
+    for i in 0..r.merge.len() { for k in 0..i { if r.merge[i] == r.merge[k] { fail store.Refused { reason: "A session can go into another only once." } } } }
+    sql.tx_with(.Immediate) { tx => provide { sql.InTx(tx.id()) } { make(r, game)? } }?
+}
+
+fn make(r: Request, game: core.GameData) -> Built needs { sql.Db } fails { sql.Error, store.Refused } {
+    let sources: Vec<Source> = []
+    for id in r.merge { sources.push(source_of(id)?) }
+    let window = r.window
+    for s in sources {
+        window.start = std.num.min(window.start, s.time.start)
+        window.stop = std.num.max(window.stop, s.time.stop)
+    }
+    let id = core.session_id(r.name, core.iso(window.start))
+    if has_session(id)? { fail store.Refused { reason: "A session named '${r.name}' that starts at the same time is there already." } }
+    let _ = sql"INSERT INTO session (session_id, name, notes) VALUES ($id, ${r.name}, ${r.notes})".exec()?
+    let roles: Map<i64, core.Role> = Map.new()
+    for p in r.roster {
+        if roles.contains(p.id) { continue }
+        let _ = roles.insert(p.id, p.role)
+        let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES (${p.id}, ${p.name})".exec()?
+        let _ = sql"INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ($id, ${p.id}, ${core.role_text(p.role)})".exec()?
+    }
+
+    let out = Built { id: id.clone(), name: r.name.clone(), window }
+    // Whose time is taken: by sessions that keep their ore, and by those whose rows are copied.
+    let taken = [x.clone() for x in r.exclusions]
+    for s in sources {
+        for p in s.pilots { taken.push(core.Exclusion { pilot: p, time: s.time, session: s.id.clone() }) }
+        out.copied += sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) SELECT $id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role FROM log WHERE session_id = ${s.id} ORDER BY log_id".exec()?.to_u64()
+    }
+    let events = [e.clone() for e in r.events]
+    events.sort_by { a, b => a.at.cmp(b.at) }
+    let ore: Vec<i64> = []
+    for e in events {
+        let .Some(role) = roles.lookup(e.pilot) else { out.strangers += 1; continue }
+        if core.excluded(taken, e.pilot, e.at) { out.owned += 1; continue }
+        if core.is_ore(e.kind) {
+            if e.type_id is .None { out.unknown += 1; continue }
+            ore.push(e.at)
+        }
+        store.write_event(id, e, game, core.role_text(role))?
+        out.parsed += 1
+    }
+    let runs: Vec<core.Span> = []
+    for s in sources { for x in s.runs { runs.push(x) } }
+    for s in core.timeline(window, [s.time for s in sources], runs, ore, r.idle_minutes * core.MINUTE_MS) {
+        let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, ${core.iso(s.start)}, ${core.iso(s.stop ?? s.start)}, ${if s.pause { 1i64 } else { 0i64 }})".exec()?
+    }
+    for s in sources {
+        let _ = sql"UPDATE session SET archived = 1, merged_into = $id WHERE session_id = ${s.id}".exec()?
+        out.archived.push(s.id.clone())
+    }
+    move out
+}
+
+/// True when there is a session with this id, archived or not.
+pub fn has_session(id: str) -> bool needs { sql.Db } fails { sql.Error } { sql"SELECT 1 FROM session WHERE session_id = $id".scalar_opt<i64>()? is .Some(_) }
+
+fn source_of(id: str) -> Source needs { sql.Db } fails { sql.Error, store.Refused } {
+    let .Some(archived) = sql"SELECT archived FROM session WHERE session_id = $id".scalar_opt<i64>()? else { fail store.Refused { reason: "One of the sessions is not there any more." } }
+    let name = sql"SELECT name FROM session WHERE session_id = $id".scalar<str>()?
+    if archived != 0 { fail store.Refused { reason: "'$name' went into another session before. It cannot go into a second one." } }
+    let rows = sql"SELECT start_time AS start, stop_time AS stop, is_pause AS pause FROM session_time WHERE session_id = $id ORDER BY session_time_id".query_as<TimeRow>()?
+    if rows.is_empty() { fail store.Refused { reason: "'$name' does not say when it was, so it cannot be combined." } }
+    let out = Source { id: id.clone(), time: core.Span { start: 0, stop: 0 }, runs: [], pilots: [m.id for m in store.members_of(id)?] }
+    for i in 0..rows.len() {
+        let .Some(stop) = store.moment_of(rows[i].stop.clone())? else { fail store.Refused { reason: "'$name' is still under way. Combine it once it is over." } }
+        let part = core.Span { start: store.moment_of(.Some(rows[i].start.clone()))? ?? stop, stop }
+        out.time = if i == 0 { part } else { core.Span { start: std.num.min(out.time.start, part.start), stop: std.num.max(out.time.stop, part.stop) } }
+        if rows[i].pause == 0 { out.runs.push(part) }
+    }
+    move out
+}
+
+/// The name of a session built from one day of gamelogs, and of one that is made of several days or sessions.
+const DAY_NAME: str = "{{$$DATE}} {{$$DOW}} history{{$$OVERNIGHT}}"
+const SPAN_NAME: str = "{{$$STARTDATE}} - {{$$ENDDATE}} {{$$YYYY}} history"
+
+/// The name a planned day gets.
+pub fn day_name(d: core.DayPlan) -> str { core.expand_name(DAY_NAME, [], d.window.start, .Some(d.window)) }
+
+/// The session of one planned day. `events` is the list it was planned from.
+pub fn day_request(d: core.DayPlan, events: [core.MiningEvent], idle_minutes: i64) -> Request {
+    Request {
+        name: day_name(d), window: d.window, idle_minutes
+        roster: [p.clone() for p in d.roster], events: d.lines(events)
+        merge: [s.id.clone() for s in d.merge], exclusions: [x.clone() for x in d.exclusions]
+    }
+}
+
+/// One session of several planned days, the earliest first. The time in between is pause.
+pub fn joined_request(days: [core.DayPlan], events: [core.MiningEvent], idle_minutes: i64) -> Request
+    requires days.len() > 0
+{
+    let out = day_request(days[0], events, idle_minutes)
+    for i in 1..days.len() {
+        let d = days[i]
+        out.window.stop = std.num.max(out.window.stop, d.window.stop)
+        add_pilots(mut out.roster, d.roster)
+        out.events.append_move(move d.lines(events))
+        for s in d.merge { out.merge.push(s.id.clone()) }
+        for x in d.exclusions { out.exclusions.push(x.clone()) }
+    }
+    out.name = core.expand_name(SPAN_NAME, [], out.window.start, .Some(out.window))
+    move out
+}
+
+/// Adds those who are not there yet. Who is keeps the role they have.
+fn add_pilots(mut to: Vec<core.Pilot>, more: [core.Pilot]) { for p in more { if !core.has_pilot(to, p.id) { to.push(p.clone()) } } }
+
+/// Makes one session of several saved ones, which are archived then.
+pub fn combine(ids: [str], idle_minutes: i64, game: core.GameData) -> Built needs { sql.Db } fails { sql.Error, store.Refused } {
+    if ids.len() < 2 { fail store.Refused { reason: "It takes two sessions or more to combine them." } }
+    let window: Option<core.Span> = .None
+    let roster: Vec<core.Pilot> = []
+    for id in ids {
+        let s = source_of(id)?
+        let w = window ?? s.time
+        window = .Some(core.Span { start: std.num.min(w.start, s.time.start), stop: std.num.max(w.stop, s.time.stop) })
+        add_pilots(mut roster, store.members_of(id)?)
+    }
+    let whole = window ?? core.Span { start: 0, stop: 0 }
+    build(Request { name: free_name(core.expand_name(SPAN_NAME, [], whole.start, .Some(whole)))?, window: whole, roster: move roster, merge: ids.to_vec(), idle_minutes }, game)?
+}
+
+/// The name, or with `(2)` and so on behind it when it is taken.
+pub fn free_name(name: str) -> str needs { sql.Db } fails { sql.Error } {
+    let out = name.clone()
+    let n: u64 = 2
+    while sql"SELECT 1 FROM session WHERE name = $out LIMIT 1".scalar_opt<i64>()? is .Some(_) { out = "$name ($n)"; n += 1 }
+    out
+}

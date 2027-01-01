@@ -1,0 +1,149 @@
+/// Writing sessions down, and finding out where writing stopped.
+namespace store
+
+/// Everyone who opens the app after a session was deleted would get it back from the logs. This moment
+/// says from where on lines may be caught up with.
+pub const CATCH_UP_AFTER: str = "catch_up_after"
+
+/// Writes what the rules decided, for the session `current`, which changes when one begins or ends. The
+/// ones that begin are also added to `began`. All of it belongs in one transaction with whatever it depends on.
+pub fn write_acts(mut current: Option<str>, mut began: Vec<str>, acts: [core.Act], game: core.GameData, names: Map<i64, str>) needs { sql.Db } fails { sql.Error } {
+    for a in acts {
+        if a is .Begin(at) {
+            let id = begin_session(at)?
+            began.push(id.clone())
+            current = .Some(move id)
+            continue
+        }
+        let .Some(id) = current else { fail sql.Error.Usage }
+        match a {
+            .Begin(_) => ()
+            .Join(pilot) => {
+                let name = names.lookup(pilot) ?? "$pilot"
+                let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES ($pilot, $name)".exec()?
+                let _ = sql"INSERT OR IGNORE INTO session_pilot (session_id, pilot_id, role) VALUES ($id, $pilot, 'Miner')".exec()?
+            }
+            .Keep(e) => write_event(id, e, game, "Miner")?
+            .Pause(at) => { stop_row(id, at)?; start_row(id, at, 1)? }
+            .Resume(at) => { stop_row(id, at)?; start_row(id, at, 0)? }
+            .Unpause => {
+                drop_open_pause(id)?
+                let _ = sql"UPDATE session_time SET stop_time = NULL WHERE session_time_id = (SELECT MAX(session_time_id) FROM session_time WHERE session_id = $id)".exec()?
+            }
+            .End => { drop_open_pause(id)?; current = .None }
+            .Cut(at) => { stop_row(id, at)?; current = .None }
+        }
+    }
+}
+
+/// Writes one mining line. What it takes up is stored beside it, or left empty when that is not known.
+pub fn write_event(id: str, e: core.MiningEvent, game: core.GameData, role: str) needs { sql.Db } fails { sql.Error } {
+    let volume: Option<f64> = .None
+    if e.type_id is .Some(t) && game.ore(t) is .Some(p) { volume = .Some(e.units.to_f64() * p.volume) }
+    let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ($id, ${e.pilot}, ${core.iso(e.at)}, ${core.kind_text(e.kind)}, ${e.type_id}, ${e.units}, $volume, $role)".exec()?
+}
+
+/// Makes a session named after its day. A second one that day gets `(2)`, and so on.
+fn begin_session(at: i64) -> str needs { sql.Db } fails { sql.Error } {
+    let day = core.expand_name("{{$$DATE}} {{$$DOW}}", [], at, .None)
+    let name = day.clone()
+    let n: u64 = 2
+    while sql"SELECT 1 FROM session WHERE name = $name LIMIT 1".scalar_opt<i64>()? is .Some(_) {
+        name = "$day ($n)"
+        n += 1
+    }
+    let id = core.session_id(name, core.iso(at))
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, $name)".exec()?
+    start_row(id, at, 0)?
+    id
+}
+
+fn start_row(id: str, at: i64, pause: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, ${core.iso(at)}, NULL, $pause)".exec()?
+}
+
+fn stop_row(id: str, at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE session_time SET stop_time = ${core.iso(at)} WHERE session_id = $id AND stop_time IS NULL".exec()?
+}
+
+fn drop_open_pause(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM session_time WHERE session_id = $id AND stop_time IS NULL AND is_pause = 1".exec()?
+}
+
+/// The session that was under way when writing stopped.
+pub struct Unfinished { pub id: str, pub state: core.UnderWay }
+
+@derive(sql.Row)
+struct OpenRow { id: str, start: str, pause: i64 }
+
+/// Finds the unfinished session. An app that crashed may have left more than one; the newest goes on and
+/// the others end after their last ore, as they would have if the app had kept running.
+pub fn unfinished(idle: i64) -> Option<Unfinished> needs { sql.Db } fails { sql.Error } {
+    let out: Option<Unfinished> = .None
+    for r in sql"SELECT session_id AS id, start_time AS start, is_pause AS pause FROM session_time WHERE stop_time IS NULL ORDER BY start_time DESC, session_time_id DESC".query_as<OpenRow>()? {
+        let since = moment_of(.Some(r.start.clone()))? ?? 0
+        let started = moment_of(sql"SELECT MIN(start_time) FROM session_time WHERE session_id = ${r.id}".scalar<Option<str>>()?)? ?? since
+        let last = moment_of(sql"SELECT MAX(eve_timestamp) FROM log WHERE session_id = ${r.id} AND event_kind IN ('Tick', 'Crit')".scalar<Option<str>>()?)? ?? started
+        // Version 0.1 had a Continue button that started a run without any ore.
+        if r.pause == 0 && since > last { last = since }
+        if out is .Some(first) {
+            if first.id == r.id { continue }
+            if r.pause == 1 { drop_open_pause(r.id)? } else { stop_row(r.id, last + idle)? }
+            continue
+        }
+        let pilots: Set<i64> = Set.new()
+        for p in sql.column<i64>(sql"SELECT pilot_id FROM session_pilot WHERE session_id = ${r.id}")? { let _ = pilots.insert(p) }
+        out = .Some(Unfinished { id: r.id.clone(), state: core.UnderWay { started, last, paused: if r.pause == 1 { .Some(since) } else { .None }, pilots } })
+    }
+    move out
+}
+
+/// A line as it was stored, to tell which lines of a second are known already.
+@derive(sql.Row, Eq)
+pub struct Stored { pub kind: str, pub type_id: Option<i64>, pub units: i64 }
+
+/// How far a pilot's lines are stored: everything before `at`, and these of that second.
+pub struct Mark { pub at: i64, pub same: Vec<Stored> = [] }
+
+/// How far everybody's lines are stored.
+pub struct Marks {
+    pub pilots: Map<i64, Mark>
+    /// For everyone else.
+    pub others: Mark
+}
+
+@derive(sql.Row)
+struct LastOf { pilot: i64, last: str }
+
+/// Where each pilot's lines were last written down, going by the newest session and any that overlap it.
+/// Nothing when no session was ever saved.
+pub fn marks() -> Option<Marks> needs { sql.Db } fails { sql.Error } {
+    let after = moment_of(read_setting(CATCH_UP_AFTER)?)?
+    let .Some(start) = sql"SELECT MAX(first) FROM (SELECT MIN(start_time) AS first FROM session_time GROUP BY session_id)".scalar<Option<str>>()? else {
+        // Every session was deleted.
+        if after is .Some(a) { return .Some(Marks { pilots: Map.new(), others: Mark { at: a + 1 } }) }
+        return .None
+    }
+    let at = moment_of(.Some(start.clone()))? ?? 0
+    let last: Map<i64, str> = Map.new()
+    let newest = sql.column<str>(sql"SELECT session_id FROM session_time GROUP BY session_id HAVING MIN(start_time) >= $start OR MAX(COALESCE(stop_time, '9')) > $start")?
+    for id in newest {
+        for r in sql"SELECT pilot_id AS pilot, MAX(eve_timestamp) AS last FROM log WHERE session_id = $id GROUP BY pilot_id".query_as<LastOf>()? {
+            if last.lookup(r.pilot) is .Some(l) && std.text.cmp(l, r.last) is .Greater { continue }
+            let _ = last.insert(r.pilot, r.last.clone())
+        }
+    }
+    let out = Marks { pilots: Map.new(), others: Mark { at } }
+    for (pilot, text) in last.entries() {
+        let mark = Mark { at: moment_of(.Some(text.clone()))? ?? 0 }
+        for id in newest { mark.same.append_move(move sql"SELECT event_kind AS kind, type_id, COALESCE(units, 0) AS units FROM log WHERE session_id = $id AND pilot_id = $pilot AND eve_timestamp = $text".query_as<Stored>()?) }
+        if mark.at > out.others.at { out.others.at = mark.at }
+        let _ = out.pilots.insert(pilot, move mark)
+    }
+    if after is .Some(a) {
+        // Nothing at or before this moment may come back, not even from its own second.
+        if a >= out.others.at { out.others = Mark { at: a + 1 } }
+        for (pilot, mark) in out.pilots.entries() { if a >= mark.at { let _ = out.pilots.insert(pilot, Mark { at: a + 1 }) } }
+    }
+    .Some(move out)
+}

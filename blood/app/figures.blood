@@ -1,0 +1,72 @@
+/// One session with everything a screen shows of it.
+namespace evedashboard
+
+/// Worked out by the store's task, so that the screens only have to draw it.
+struct Detail {
+    id: str = ""
+    name: str = ""
+    start: i64 = 0
+    /// The end of its last run, or the moment this was worked out while that run is still going.
+    stop: i64 = 0
+    /// True while it runs. The time since `stop` then counts as well.
+    runs: bool = false
+    stats: core.SessionStats = core.SessionStats { id: "" }
+    /// Milliseconds of pause between `start` and `stop`.
+    paused: i64 = 0
+    line: Vec<core.RatePoint> = []
+    /// For each pilot of `stats`, their last half hour.
+    trends: Vec<Vec<f64>> = []
+    /// For each pilot of `stats`, their ores.
+    ores: Vec<Vec<reporting.OreLine>> = []
+    stretches: Vec<core.Stretch> = []
+    notes: str = ""
+}
+
+const CHART_STEPS: u64 = 40
+const TREND_MINS: u64 = 30
+
+/// Seconds of mining up to `now`, in EVE's time.
+fn Detail.secs(d: Detail, now: i64) -> f64 {
+    if d.runs && now > d.stop { d.stats.active + (now - d.stop).to_f64() / 1000.0 } else { d.stats.active }
+}
+
+/// Reads and works out one session as of `now`, in EVE's time. An unknown one comes back empty.
+fn detail(id: str, game: core.GameData, set: store.Settings, now: i64) -> Detail needs { sql.Db, std.Log } fails { sql.Error } {
+    let t = store.Tally.new(id, true)
+    detail_from(mut t, game, set, now)?
+}
+
+/// The same with what has been read of it before.
+fn detail_from(mut t: store.Tally, game: core.GameData, set: store.Settings, now: i64) -> Detail needs { sql.Db, std.Log } fails { sql.Error } {
+    let id = t.id.clone()
+    let .Some(name) = sql"SELECT name FROM session WHERE session_id = $id".scalar_opt<str>()? else { return Detail {} }
+    let notes = sql"SELECT coalesce(notes, '') FROM session WHERE session_id = $id".scalar_opt<str>()? ?? ""
+    let runs = store.stretches(id)?
+    t.read()?
+    let ore = t.by_minute()
+    let stop = now
+    let open = false
+    for r in runs {
+        if r.pause { continue }
+        stop = r.stop ?? now
+        open = r.stop is .None
+    }
+    let start = if runs.is_empty() { stop } else { runs[0].start }
+    let stats = reporting.session_from(t, game, set.price_mode, set.refining_yield, now)?
+    // The largest haul on top. The id decides between equals, so rows do not swap places at random.
+    stats.pilots.sort_by { a, b => if a.mined.m3 == b.mined.m3 { a.pilot.id.cmp(b.pilot.id) } else if a.mined.m3 > b.mined.m3 { .Less } else { .Greater } }
+    stats.worth.refined.sort_by { a, b => if a.isk == b.isk { b.units.cmp(a.units) } else if a.isk > b.isk { .Less } else { .Greater } }
+    Detail {
+        id: id.clone(), name: move name, start, stop, runs: open
+        paused: core.paused_between(runs, start, stop)
+        line: core.rate_course(ore, runs, start, stop, CHART_STEPS)
+        trends: [core.trend(ore, p.pilot.id, stop, TREND_MINS) for p in stats.pilots]
+        ores: reporting.ores_of(stats, game, set.price_mode, set.refining_yield)?
+        stretches: runs.clone(), notes: move notes
+        stats: move stats
+    }
+}
+
+fn priced(id: str, game: core.GameData, set: store.Settings, now: i64) -> core.SessionStats needs { sql.Db, std.Log } fails { sql.Error } {
+    reporting.session(id, game, set.price_mode, set.refining_yield, now)?
+}

@@ -1,0 +1,159 @@
+namespace mining
+
+const SAMPLES: str = "mining/testdata/Gamelogs"
+
+fn header(name: str) -> str { "------------------------------------------------------------\r\n  Gamelog\r\n  Listener: $name\r\n" }
+
+/// Puts a gamelog with this pilot in a folder and dates it.
+fn put(folder: str, file: str, name: str, day: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, file)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(header(name)))?
+    let when = std.time.Timestamp { ns: day * core.DAY_MS * 1_000_000 }
+    std.sys.Fs.set_times(path, .At(when), .At(when))?
+}
+
+fn names(found: Vec<Character>) -> str { std.text.join([c.name.clone() for c in found], ",") }
+
+test "only gamelog names are gamelogs" {
+    assert name_parts("20260428_224855_90863271.txt") == .Some((core.parse_iso("2026-04-28T22:48:55Z")?, 90863271))
+    for bad in ["20260422_010842.txt", "20260428_224855_90863271.log", "20260428_224855_.txt", "20260428_224855_9086x271.txt", "2026042_8224855_90863271.txt", "x20260428_224855_9086327.txt", "20261328_224855_90863271.txt", "20260428_224855_99999999999999999999.txt", ""] {
+        assert name_parts(bad) is .None
+    }
+}
+
+test "the sample folder holds five pilots, each with their newest gamelog" {
+    provide { std.sys.Host, core.KeepLog } {
+        let found = find_pilots(SAMPLES)
+        let who: Map<i64, str> = Map.new()
+        for c in found {
+            let _ = who.insert(c.id, "${c.name} ${c.log.name}")
+            assert c.log.top
+        }
+        assert who.len() == 5 && found.len() == 5
+        assert who.lookup(90863271) == .Some("Fierro Fallen 20260428_224855_90863271.txt")
+        assert who.lookup(2124289934) == .Some("Felicity Fallen 20260428_224917_2124289934.txt")
+        assert who.lookup(2123642033) == .Some("Verka Fallen 20260428_224920_2123642033.txt")
+        assert who.lookup(2123571009) == .Some("Vera Fallen 20260428_224856_2123571009.txt")
+        assert who.lookup(2123831393) == .Some("Gothy Fallen 20260428_224858_2123831393.txt")
+        let log = core.LogKept.lines()
+        assert log.len() == 1 && log[0].contains("99999999") && log[0].contains("Listener")
+    }
+}
+
+test "old gamelogs are found only when asked for" {
+    provide { std.sys.Host, core.KeepLog } {
+        assert find_logs(SAMPLES, false).len() == 8
+        let all = find_logs(SAMPLES, true)
+        assert all.len() == 9
+        assert all.count({ l => !l.top }) == 1
+    }
+}
+
+test "a gamelog that is also in old counts once, as the one on top" {
+    provide { std.sys.Host, core.KeepLog } {
+        let dir = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let old = std.path.join(dir.path(), "old")
+        std.sys.Fs.make_dir_all(old)?
+        put(old, "20260501_100000_111.txt", "In Old", 1)?
+        put(old, "20260401_100000_111.txt", "Older", 1)?
+        put(dir.path(), "20260501_100000_111.txt", "On Top", 2)?
+        let all = find_logs(dir.path(), true)
+        assert std.text.join([ "${l.name}:${l.top}" for l in all], " ") == "20260401_100000_111.txt:false 20260501_100000_111.txt:true"
+    }
+}
+
+test "a missing folder is a warning" {
+    provide { std.sys.Host, core.KeepLog } {
+        assert find_pilots("C:/no/such/folder").len() == 0
+        let log = core.LogKept.lines()
+        assert log.len() == 1 && log[0].contains("C:/no/such/folder")
+    }
+}
+
+test "pilots come by last activity, then by name, and a broken name stops nobody" {
+    provide { std.sys.Host, core.KeepLog } {
+        let dir = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put(dir.path(), "20260501_100000_111.txt", "Oldest Pilot", 100)?
+        put(dir.path(), "20260502_100000_222.txt", "charlie Bravo", 200)?
+        put(dir.path(), "20260502_100001_333.txt", "Alice Bravo", 200)?
+        put(dir.path(), "20260503_100000_444.txt", "  Newest Pilot  ", 300)?
+        put(dir.path(), "20260503_100000_99999999999999999999.txt", "Overflow Pilot", 300)?
+        assert names(find_pilots(dir.path())) == "Newest Pilot,Alice Bravo,charlie Bravo,Oldest Pilot"
+        let log = core.LogKept.lines()
+        assert log.len() == 1 && log[0].contains("99999999999999999999")
+    }
+}
+
+test "a finished gamelog is read to its very end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "a.txt")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("one\r\ntwo"))?
+        let seen = ""
+        read_log(path) { line => seen.push("[${std.text.from_utf8_lossy(line)}]") }?
+        assert seen == "[one][two]"
+    }
+}
+
+test "every mining line of the sample gamelogs is understood" {
+    provide { std.sys.Host, core.KeepLog } {
+        let mining: u64 = 0
+        let events: u64 = 0
+        for log in find_logs(SAMPLES, true) {
+            read_log(log.path) { line =>
+                if std.bytes.find(line, 0, line.len(), b"(mining)") < line.len() { mining += 1 }
+                if read_line(line, log.pilot) is .Event(_) { events += 1 }
+            }?
+        }
+        assert mining > 2000 && events == mining
+    }
+}
+
+fn day_time(day: u64, hour: u64, minute: u64, second: u64) -> i64 { core.moment(2026, 4, day, hour, minute, second) ?? 0 }
+
+/// The files that can say something about a span of April 2026, and how many mining lines of it they hold.
+fn past(folder: str, from: i64, to: i64) -> (str, Vec<core.MiningEvent>) needs { std.sys.Fs, std.Log } {
+    let window = core.Span { start: from, stop: to }
+    let logs = past_logs(folder, window)
+    let events: Vec<core.MiningEvent> = []
+    let ores = OreNames.new(core.GameData.new())
+    for l in logs { read_past(l, window, mut ores, mut events) }
+    (std.text.join([ "${l.name}:${l.top}" for l in logs], " "), move events)
+}
+
+test "the past is read from the logs that can hold it, line by line" {
+    provide { std.sys.Host, core.KeepLog } {
+        let (files, events) = past(SAMPLES, day_time(28, 23, 0, 0), day_time(29, 2, 0, 0))
+        // Each pilot's log from before the last one ended when that began.
+        assert files.contains("20260428_224855_90863271.txt") && !files.contains("20260428_211713_90863271.txt")
+        let mine = [e.at for e in events if e.pilot == 90863271]
+        assert mine.len() == 526 && mine[0] == day_time(28, 23, 41, 45) && mine[525] == day_time(29, 1, 16, 19)
+        let (_, cut) = past(SAMPLES, day_time(28, 23, 41, 45), day_time(28, 23, 59, 59))
+        let part = [e.at for e in cut if e.pilot == 90863271]
+        assert part.len() > 0 && part.len() < 526 && part[0] == day_time(28, 23, 41, 45)
+    }
+}
+
+test "the past is also in the folder old, and not before the first log" {
+    provide { std.sys.Host, core.KeepLog } {
+        let (files, _) = past(SAMPLES, day_time(24, 13, 0, 0), day_time(24, 20, 0, 0))
+        assert files.contains("20260424_133911_2124289934.txt:false")
+        let (none, events) = past(SAMPLES, core.moment(2023, 1, 1, 0, 0, 0) ?? 0, core.moment(2023, 1, 2, 0, 0, 0) ?? 0)
+        assert none == "" && events.is_empty()
+    }
+}
+
+test "names come from everybody's newest gamelog, or are their number" {
+    provide { std.sys.Host, core.KeepLog } {
+        let dir = std.r#test.TempDir.with_prefix("logs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put(dir.path(), "20260501_100000_111.txt", "Before", 1)?
+        put(dir.path(), "20260502_100000_111.txt", "After", 2)?
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "20260502_100000_222.txt"), std.bytes.of_str("nothing"))?
+        let names = names_in(past_logs(dir.path(), core.Span { start: 0, stop: day_time(28, 0, 0, 0) * 2 }))
+        assert names.lookup(111) == .Some("After") && names.lookup(222) == .Some("222")
+    }
+}

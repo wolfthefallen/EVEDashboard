@@ -1,0 +1,14 @@
+namespace core
+
+fn day_at(year: u64, month: u64, day: u64) -> i64 { day_number(moment(year, month, day, 12, 0, 0) ?? 0) }
+
+test "days, months and years find each other" {
+    assert year_start(2026) == day_at(2026, 1, 1) && year_start(2024) + 366 == year_start(2025) && year_start(1970) == 0
+    assert month_at(0) == 0 && month_at(day_at(2026, 12, 31)) == 56 * 12 + 11
+    for y in [2024u64, 2026] { for m in 1..13u64 { assert month_start(month_at(day_at(y, m, 28))) == day_at(y, m, 1) } }
+    assert year_of(day_at(2025, 12, 31)) == 2025 && year_of(day_at(2026, 1, 1)) == 2026
+}
+
+test "weeks begin on Monday" {
+    assert weekday(day_at(2026, 12, 28)) == 0 && weekday(day_at(2026, 12, 31)) == 3 && weekday(day_at(2027, 1, 3)) == 6 && weekday(-4) == 6
+}

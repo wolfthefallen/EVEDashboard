@@ -1,18 +1,17 @@
 # CI + automatic releases.
 #
-# Every push to master and every pull request against master is built and
-# tested on Windows (WPF needs it). On a push to master the release job then
-# reads <Version> from Directory.Build.props: if no tag v<Version> exists yet,
-# it publishes the single-file self-contained EVEDashboard.exe, zips a copy,
-# and creates the GitHub release (tag + title v<Version>, marked latest) with
-# both assets - the same shape every hand-made release has had, and exactly
-# what the app's launch update check reads from releases/latest.
+# Every push to master and every pull request against master is checked, tested and built by blood.yml. On a
+# push to master the release job then reads the version from blood/app/main.blood: if no tag v<version>
+# exists yet, it takes the exe that job built, zips a copy, and creates the GitHub release (tag + title
+# v<version>, marked latest) with both - which is what the app's look for a newer version reads from
+# releases/latest.
 #
-# Release notes come from the "## v<Version>" section of CHANGELOG.md; if that
-# section is missing, GitHub's auto-generated notes are used instead.
+# Release notes come from the "## v<version>" section of CHANGELOG.md; if that section is missing, GitHub's
+# auto-generated notes are used instead.
 #
-# To ship: bump <Version>, write its CHANGELOG section, merge to master.
-# A master push whose version already has a tag builds and tests only.
+# To ship: set the version in blood/app/main.blood and blood/app/package.blood, write its CHANGELOG section,
+# merge to master. A push whose version already has a tag builds and tests only. A trial version such as
+# 0.2.0-beta.1 is refused here, so it can never become everybody's latest release.
 
 name: CI
 
@@ -31,31 +30,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-test:
-    name: Build and test
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-
-      - name: Build
-        run: dotnet build
-
-      - name: Test
-        run: dotnet test --no-build
+  build:
+    uses: ./.github/workflows/blood.yml
 
   release:
     name: Release when the version is new
-    needs: build-test
+    needs: build
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the tag list is the "already released?" gate
 
@@ -63,9 +49,9 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $version = (Select-Xml -Path Directory.Build.props -XPath '//Version').Node.InnerText.Trim()
+          $version = [regex]::Match((Get-Content blood/app/main.blood -Raw), 'const VERSION: str = "([^"]+)"').Groups[1].Value
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
-            throw "Directory.Build.props <Version> '$version' is not MAJOR.MINOR.PATCH."
+            throw "The version '$version' in blood/app/main.blood is not MAJOR.MINOR.PATCH."
           }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=v$version" >> $env:GITHUB_OUTPUT
@@ -77,27 +63,22 @@ jobs:
           $tag = '${{ steps.version.outputs.tag }}'
           if (git tag --list $tag) {
             "release=false" >> $env:GITHUB_OUTPUT
-            "Tag **$tag** already exists - nothing to release. Bump ``<Version>`` in Directory.Build.props to cut the next one." >> $env:GITHUB_STEP_SUMMARY
+            "Tag **$tag** already exists - nothing to release. Raise the version in blood/app to cut the next one." >> $env:GITHUB_STEP_SUMMARY
           }
           else {
             "release=true" >> $env:GITHUB_OUTPUT
           }
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/download-artifact@v7
         if: steps.gate.outputs.release == 'true'
         with:
-          dotnet-version: 8.0.x
-
-      - name: Publish the single-file exe
-        if: steps.gate.outputs.release == 'true'
-        run: dotnet publish src/EveDashboard.App.Wpf -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+          name: EVEDashboard-blood
+          path: artifacts
 
       - name: Package the release assets
         if: steps.gate.outputs.release == 'true'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          Copy-Item src/EveDashboard.App.Wpf/bin/Release/net8.0-windows/win-x64/publish/EVEDashboard.exe artifacts/EVEDashboard.exe
           Compress-Archive -Path artifacts/EVEDashboard.exe -DestinationPath artifacts/EVEDashboard.zip -Force
           Get-ChildItem artifacts | Format-Table Name, Length
 

@@ -1,0 +1,22 @@
+/// Session ids.
+namespace core
+
+/// The owner of a stored price that belongs to no session. As long as a real id, and never one.
+pub const NO_SESSION: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// A session's id: the lowercase sha256 of its name, the character 0x1F and its first start time
+/// exactly as stored. The same session gets the same id here, in version 0.1 and after an import. The
+/// separator keeps a name that ends in digits apart from the time.
+pub fn session_id(name: str, start_iso: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str("$name\u{1f}$start_iso"))
+    std.enc.hex_str(hash)
+}
+
+/// True for text shaped like `session_id` makes it. Old stores and files number their sessions instead.
+pub fn is_session_id(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for c in std.bytes.of_str(s) {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}

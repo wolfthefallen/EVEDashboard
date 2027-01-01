@@ -1,0 +1,20 @@
+/// Prints what the app works out, to compare before and after a change. Never part of the app itself.
+Package {
+    name: "parity"
+    version: "0.2.0"
+    entry: "parity.main"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", source: .Path { path: "../core" } },
+        Dep { name: "mining", source: .Path { path: "../mining" }, caps: [.Fs] },
+        Dep { name: "store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sde", source: .Path { path: "../sde" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "market", source: .Path { path: "../market" }, caps: [.Clock] },
+        Dep { name: "reporting", source: .Path { path: "../reporting" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "recorder", source: .Path { path: "../recorder" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "sessionio", source: .Path { path: "../sessionio" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] },
+        Dep { name: "winhost", source: .Path { path: "../winhost" }, allow_ffi: true },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

@@ -1,0 +1,19 @@
+namespace winhost
+
+fn failure(url: str) -> str needs { core.Web } {
+    match move (try core.Web.get(url, core.AGENT, [])) {
+        .Ok(a) => "answered ${a.status}"
+        .Err(e) => e.why
+    }
+}
+
+test "without a connection every request fails with words, and stopping ends them all" {
+    provide { Native, WindowsWeb } {
+        assert failure("https://127.0.0.1:1/") == "no connection to the server"
+        assert failure("https://nobody.invalid/").contains("name was not found")
+        stop_web()
+        assert failure("https://127.0.0.1:1/") == "the app is closing"
+        let size: Option<u64> = try core.Web.length("https://127.0.0.1:1/", core.AGENT)
+        assert size is .None
+    }
+}

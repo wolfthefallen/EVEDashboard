@@ -1,0 +1,58 @@
+/// Item lists pasted from EVE.
+namespace core
+
+/// One pasted line: an item's name and how many.
+@derive(Eq)
+pub struct PasteLine {
+    pub name: str
+    pub units: i64
+}
+
+/// Reads pasted text, one item a line. Never fails.
+///
+/// With tabs, as EVE copies an inventory, the name comes first and the count is the first later field
+/// with a digit in it. Without tabs the last word is the count when it has a digit: `Veldspar 500`,
+/// `Veldspar x500`. No count means one. Thousands separators of any kind are ignored, because EVE
+/// counts whole units.
+pub fn parse_paste(text: str) -> Vec<PasteLine> {
+    let out: Vec<PasteLine> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        let item = if line.contains("\t") { tabbed(line) } else { spaced(line) }
+        if item.name.len() > 0 { out.push(move item) }
+    }
+    move out
+}
+
+fn tabbed(line: str) -> PasteLine {
+    let fields = line.split("\t")
+    let units: i64 = 1
+    for i in 1..fields.len() {
+        if count_in(fields[i]) is .Some(n) {
+            units = n
+            break
+        }
+    }
+    PasteLine { name: fields[0].trim(), units }
+}
+
+fn spaced(line: str) -> PasteLine {
+    let at = line.rfind(" ") catch { std.NotFound => 0 }
+    if at > 0 && count_in(line[at + 1..]) is .Some(units) { return PasteLine { name: line[..at].trim(), units } }
+    PasteLine { name: line.trim(), units: 1 }
+}
+
+/// The digits of a word as a count above zero, or nothing when it has none or far too many.
+fn count_in(word: str) -> Option<i64> {
+    let n: i64 = 0
+    let any = false
+    for c in std.bytes.of_str(word) {
+        if c >= '0' && c <= '9' {
+            any = true
+            n = n.checked_mul(10) catch { std.Overflow { .. } => return .None }
+            n = n.checked_add((c - '0').to_i64()) catch { std.Overflow { .. } => return .None }
+        }
+    }
+    if any && n > 0 { .Some(n) } else { .None }
+}

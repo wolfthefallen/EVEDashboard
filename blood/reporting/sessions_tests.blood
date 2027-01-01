@@ -1,0 +1,120 @@
+namespace reporting
+
+const TEN: i64 = 1_777_975_200_000
+
+/// A session of an hour with a pause of ten minutes in the middle, `day` days after 5 May 2026, 10:00.
+fn an_hour(id: str, day: i64) needs { sql.Db } fails { sql.Error } {
+    let name = "Session $id"
+    let _ = sql"INSERT INTO session (session_id, name) VALUES ($id, $name)".exec()?
+    for (from, to, pause) in [(0i64, 20i64, 0i64), (20, 30, 1), (30, 60, 0)] {
+        let start = core.iso(TEN + day * core.DAY_MS + from * core.MINUTE_MS)
+        let stop = core.iso(TEN + day * core.DAY_MS + to * core.MINUTE_MS)
+        let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ($id, $start, $stop, $pause)".exec()?
+    }
+}
+
+fn joins(id: str, pilot: i64, name: str, role: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR IGNORE INTO pilot (pilot_id, name) VALUES ($pilot, $name)".exec()?
+    let _ = sql"INSERT INTO session_pilot (session_id, pilot_id, role) VALUES ($id, $pilot, $role)".exec()?
+}
+
+fn mines(id: str, pilot: i64, type_id: i64, units: i64, m3: f64, role: str) needs { sql.Db } fails { sql.Error } {
+    let at = core.iso(TEN + core.MINUTE_MS)
+    let _ = sql"INSERT INTO log (session_id, pilot_id, eve_timestamp, event_kind, type_id, units, volume_m3, role) VALUES ($id, $pilot, $at, 'Tick', $type_id, $units, $m3, $role)".exec()?
+}
+
+/// Veldspar gives Tritanium, one for one in batches of a hundred; Scordite Tritanium and Pyerite.
+fn two_ores() -> core.GameData {
+    let g = core.GameData.new()
+    g.add_ore(core.Product { type_id: 1230, name: "Veldspar", volume: 0.1, portion: 100 })
+    g.add_material(1230, core.Material { type_id: 34, units: 100 }, "Tritanium")
+    g.add_ore(core.Product { type_id: 1228, name: "Scordite", volume: 0.15, portion: 100 })
+    g.add_material(1228, core.Material { type_id: 34, units: 50 }, "Tritanium")
+    g.add_material(1228, core.Material { type_id: 35, units: 50 }, "Pyerite")
+    g
+}
+
+fn priced(id: str, trit: f64, pye: f64) needs { sql.Db } fails { sql.Error } {
+    store.seed_stations()?
+    market.save_prices(id, [core.Price { type_id: 34, station: store.JITA, buy: .Some(trit) }, core.Price { type_id: 35, station: store.JITA, buy: .Some(pye) }], TEN)?
+}
+
+test "the list has every session, the newest first, with its pilots and what became of it" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        assert list_sessions()?.is_empty()
+        an_hour("a", 0)?
+        an_hour("b", 2)?
+        an_hour("c", 1)?
+        let _ = sql"INSERT INTO session (session_id, name) VALUES ('d', 'Never began')".exec()?
+        // A pause before the first run is not its beginning.
+        let _ = sql"INSERT INTO session_time (session_id, start_time, stop_time, is_pause) VALUES ('a', '2026-05-05T09:00:00.000Z', '2026-05-05T10:00:00.000Z', 1)".exec()?
+        let _ = sql"UPDATE session SET archived = 1, merged_into = 'b' WHERE session_id = 'c'".exec()?
+        joins("a", 1, "Zed", "Miner")?
+        joins("a", 2, "Anna", "Cyno")?
+        let list = list_sessions()?
+        assert std.text.join([x.id.clone() for x in list], " ") == "b c a d"
+        assert list[1].archived && list[1].merged_into == "b" && !list[0].archived
+        assert list[2].start == TEN && list[2].pilots == 2 && list[2].who.contains("Anna") && list[2].name == "Session a"
+        assert list[3].start == 0 && list[3].pilots == 0 && list[3].who.is_empty()
+    }
+}
+
+test "each pilot's ores are valued on their own, and add up to the session" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        an_hour("a", 0)?
+        for (p, role) in [(1i64, "Miner"), (2, "Miner"), (3, "Cyno"), (4, "Booster"), (5, "Combat")] { joins("a", p, "P$p", role)? }
+        // Two halves of a batch at two pilots are worth nothing, whatever they would be together.
+        mines("a", 1, 1230, 150, 15.0, "Miner")?
+        mines("a", 1, 1228, 1000, 150.0, "Miner")?
+        mines("a", 2, 1230, 250, 25.0, "Miner")?
+        mines("a", 3, 1230, 9000, 900.0, "Cyno")?
+        mines("a", 4, 1230, 9000, 0.0, "Booster")?
+        mines("a", 5, 1230, 9000, 900.0, "Combat")?
+        mines("a", 2, 99, 10, 1.0, "Miner")?
+        priced("a", 2.0, 10.0)?
+        let g = two_ores()
+        let s = session("a", g, .Buy, 50.0, TEN + core.DAY_MS)?
+        let each = ores_of(s, g, .Buy, 50.0)?
+        assert each.len() == 5 && each[2].is_empty() && each[3].is_empty() && each[4].is_empty()
+        assert each[0] == [OreLine { type_id: 1228, name: "Scordite", units: 1000, m3: 150.0, isk: 250.0 * 2.0 + 250.0 * 10.0 }, OreLine { type_id: 1230, name: "Veldspar", units: 150, m3: 15.0, isk: 100.0 }]
+        assert each[1][1].name == "#99" && each[1][1].isk == 0.0
+        let all = sum_ores(each)
+        assert std.text.join([o.name.clone() for o in all], " ") == "Scordite Veldspar #99"
+        assert all[1].units == 400 && all[1].m3 == 40.0 && all[1].isk == 300.0
+        let sum = 0.0
+        for o in all { sum += o.isk }
+        assert sum == s.worth.isk && s.worth.isk == 3300.0
+    }
+}
+
+test "several sessions together divide everything by all the time" {
+    provide { std.sys.Host, core.KeepLog, sql.sqlite.Memory } {
+        store.ensure_schema()?
+        let g = two_ores()
+        let list: Vec<Total> = []
+        for (id, units, price) in [("a", 1000i64, 2.0f64), ("b", 3000, 5.0)] {
+            an_hour(id, 0)?
+            joins(id, 1, "Anna", "Miner")?
+            mines(id, 1, 1230, units, units.to_f64() / 10.0, "Miner")?
+            priced(id, price, 1.0)?
+            list.push(total_of(session(id, g, .Buy, 50.0, TEN + core.DAY_MS)?))
+        }
+        let both = together(list)
+        assert both.secs > 5999.9 && both.secs < 6000.1 && both.mined.m3 == 400.0 && both.mined.ticks == 2 && both.ores == [1230]
+        // Each at the prices it has kept.
+        assert both.worth.isk == 500.0 * 2.0 + 1500.0 * 5.0 && both.worth.refined.len() == 1 && both.worth.refined[0].units == 2000
+        assert core.per_second(both.mined.m3, both.secs) > 0.0666 && core.per_second(both.mined.m3, both.secs) < 0.0667
+        let none = together([])
+        assert none.secs == 0.0 && none.worth.isk == 0.0 && none.worth.refined.is_empty()
+    }
+}
+
+fn late(y: u64, m: u64, d: u64) -> i64 { core.moment(y, m, d, 23, 0, 0) ?? 0 }
+
+test "months follow each other, across a new year and with empty ones" {
+    let list = by_month([(late(2026, 1, 31), 5.0), (late(2025, 11, 1), 7.0), (late(2026, 1, 1), 1.0), (0, 100.0), (late(2024, 1, 1), 9.0)], 4)
+    assert list == [Month { year: 2025, month: 10, isk: 0.0 }, Month { year: 2025, month: 11, isk: 7.0 }, Month { year: 2025, month: 12, isk: 0.0 }, Month { year: 2026, month: 1, isk: 6.0 }]
+    assert by_month([], 12).is_empty() && by_month([(0, 3.0)], 12).is_empty()
+}

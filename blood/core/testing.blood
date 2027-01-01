@@ -1,0 +1,54 @@
+/// Helpers for the tests of every package.
+namespace core
+
+/// Reads back what `KeepLog` has kept.
+pub shareable service LogKept {
+    /// Every line logged so far.
+    fn lines() -> Vec<str>;
+}
+
+/// Keeps every logged line, so a test can read it.
+pub layer KeepLog: std.Log, LogKept {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        kept.with_mutex { lines => lines.push(msg.clone()) }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn lines() -> Vec<str> { kept.with_mutex { lines => lines.clone() } }
+}
+
+/// Reads back what `SavedWeb` was asked.
+pub shareable service WebAsked {
+    /// Every request so far: the kind, the address, the agent and the extra headers.
+    fn asked() -> Vec<str>;
+}
+
+/// Answers every address that starts with one of `pages`, and gives no answer to the rest. A saved file
+/// is written with the page's bytes.
+pub layer SavedWeb(pages: Vec<(str, u64, str)>): Web, WebAsked needs { std.sys.Fs } {
+    let asked_for: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+    fn get(url: str, agent: str, headers: [str]) -> Answer fails { NoAnswer } {
+        asked_for.with_mutex { l => l.push("GET $url | $agent | ${std.text.join([h.clone() for h in headers], ", ")}") }
+        for p in pages { if url.starts_with(p.0) { return Answer { status: p.1, body: std.bytes.of_str(p.2) } } }
+        fail NoAnswer { why: "nobody there" }
+    }
+    fn length(url: str, agent: str) -> u64 fails { NoAnswer } {
+        asked_for.with_mutex { l => l.push("LENGTH $url | $agent") }
+        for p in pages { if url.starts_with(p.0) { return p.2.len() } }
+        fail NoAnswer { why: "nobody there" }
+    }
+    fn save(url: str, agent: str, path: str) -> u64 fails { NoAnswer } {
+        asked_for.with_mutex { l => l.push("SAVE $url | $agent") }
+        for p in pages {
+            if !url.starts_with(p.0) { continue }
+            // For files the page's text is the path of a file on this disk.
+            let bytes = std.sys.Fs.read(p.2) catch { std.sys.IoError { .. } => fail NoAnswer { why: "no such file" } }
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail NoAnswer { why: "not saved" } }
+            return bytes.len()
+        }
+        fail NoAnswer { why: "nobody there" }
+    }
+    fn asked() -> Vec<str> { asked_for.with_mutex { l => l.clone() } }
+}

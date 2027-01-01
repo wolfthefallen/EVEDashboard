@@ -1,0 +1,106 @@
+namespace evedashboard
+
+fn send(mut s: State, move m: Msg) {
+    let cmds = ui.Cmds<Msg>.new()
+    on(mut s, move m, mut cmds)
+}
+
+test "the icon says in one line what is going on" {
+    assert Watch {}.line() == "No gamelogs yet"
+    assert Watch { pilots: 1, doing: .Watching }.line() == "Watching 1 pilot"
+    assert Watch { pilots: 6, doing: .Watching }.line() == "Watching 6 pilots"
+    assert Watch { pilots: 6, doing: .Paused, isk_hour: 5.0 }.line() == "Paused"
+    assert Watch { doing: .Mining }.line() == "Mining"
+    assert Watch { doing: .Mining, isk_hour: 42_100_000.0 }.line() == "Mining, 42.1M ISK/h"
+}
+
+test "closing the main window leaves the icon, and says so once" {
+    let s = State { out: [Win.Sessions, Win.Sell] }
+    send(mut s, .Hide)
+    assert !s.shown && s.out.is_empty() && !s.quit && s.wants == [Want.TellIcon] && s.set.icon_told
+    s.wants = []
+    send(mut s, .Hide)
+    assert s.wants.is_empty()
+}
+
+test "closing the main window ends the app when it is not to keep running" {
+    let s = State {}
+    send(mut s, .Set(.KeepRunning(false)))
+    send(mut s, .Hide)
+    assert s.quit && s.shown
+}
+
+test "a number counts only once the typing stops, and only when it makes sense" {
+    let s = State { now: 1_000 }
+    send(mut s, .Type(.Idle, "1"))
+    assert s.changes.is_empty() && s.typed.settle_at == 1_000 + SETTLE_MS
+    send(mut s, .Type(.Idle, "15"))
+    s.settle()
+    assert s.changes == [store.Change.IdleMinutes(15)] && s.set.idle_minutes == 15 && s.typed.settle_at == 0
+    s.changes = []
+    send(mut s, .Type(.Idle, "99"))
+    send(mut s, .Type(.Yield, "72,5"))
+    // Leaving the page takes what is there.
+    send(mut s, .Go(.Live))
+    assert s.changes == [store.Change.RefiningYield(72.5)] && s.set.idle_minutes == 15 && s.typed.idle is .None
+    assert yield_of("90.7") is .None && yield_of("") is .None && yield_of(" 50 ") is .Some(_)
+    assert minutes_of("0") is .None && minutes_of("60") is .Some(_) && minutes_of("5.5") is .None
+}
+
+test "dragging the volume stores the last value and is heard once it rests" {
+    let s = State { now: 10_000 }
+    for x in [70i64, 75, 80] { send(mut s, .Set(.Volume(x))) }
+    assert s.changes == [store.Change.Volume(80)] && s.set.volume == 80 && s.hear_at == 10_000 + HEAR_AFTER_MS
+    send(mut s, .Set(.Sound(false)))
+    assert s.hear_at == 0 && s.changes.len() == 2
+    assert volume_at(-3.0, 116.0, 16.0) == 0 && volume_at(58.0, 116.0, 16.0) == 50 && volume_at(500.0, 116.0, 16.0) == 100
+}
+
+test "dragging a column's edge counts from where it was taken and stores the last width" {
+    let s = State {}
+    send(mut s, .Grip(64.0))
+    for by in [10.0f32, 40.0, 500.0] { send(mut s, .Pull("earned", by, 164.0)) }
+    assert s.changes.len() == 1 && width_in(read_widths(s.set.widths), "earned", 64.0) == 164.0
+    send(mut s, .Pull("earned", -10.0, 164.0))
+    assert width_in(read_widths(s.set.widths), "earned", 64.0) == 54.0
+    send(mut s, .Widen("earned", 72.0))
+    assert width_in(read_widths(s.set.widths), "earned", 64.0) == 72.0 && s.changes.len() == 1
+    send(mut s, .Set(.Widths("")))
+    assert s.set.widths.is_empty()
+}
+
+test "a station needs an id, a name and a system" {
+    let s = State {}
+    send(mut s, .AddStation)
+    assert s.station_note.contains("station ID") && s.sends.is_empty()
+    send(mut s, .Type(.StationId, " 60012667 "))
+    send(mut s, .AddStation)
+    assert s.station_note.contains("name and system")
+    send(mut s, .Type(.StationName, "VI - Moon 5"))
+    send(mut s, .Type(.StationSystem, "Motsu"))
+    send(mut s, .Type(.StationRegionId, "x"))
+    send(mut s, .AddStation)
+    assert s.station_note.contains("region ID") && s.sends.is_empty()
+    send(mut s, .Type(.StationRegionId, ""))
+    send(mut s, .AddStation)
+    assert s.station_note.is_empty() && s.sends.len() == 1
+    assert station_from(s.typed)? == store.Station { id: 60_012_667, system: "Motsu", name: "VI - Moon 5" }
+    // The fields empty themselves once it is in the list.
+    take(mut s, .Stations([station_from(s.typed)?], ""))
+    assert s.typed.id.is_empty() && s.stations.len() == 1
+}
+
+test "there is one bar of each kind, and each goes on its own" {
+    let s = State {}
+    take(mut s, .Bar(Bar { kind: .Trouble, text: "a" }))
+    take(mut s, .Bar(Bar { kind: .Added, text: "b" }))
+    take(mut s, .Bar(Bar { kind: .Trouble, text: "c" }))
+    assert s.bars.len() == 2 && s.bars[0].text == "c"
+    take(mut s, .Version(.Newer(Release { tag: "v0.3.0", url: "" })))
+    assert s.bars[2].text == "Version 0.3.0 is out. You have $VERSION."
+    send(mut s, .Go(.Sessions))
+    take(mut s, .BarGone(.Trouble))
+    assert s.bars.len() == 1
+    send(mut s, .CloseBar(.Update))
+    assert s.bars.is_empty()
+}

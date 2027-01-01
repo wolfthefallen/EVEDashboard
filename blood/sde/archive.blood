@@ -1,0 +1,116 @@
+/// Reading files out of the game-data archive, a `.tar.xz`, without ever writing them to disk.
+namespace sde
+
+/// More than any file but `types.json` has.
+const SMALL_FILE: u64 = 67_108_864
+
+/// The archive, somewhere in the middle of being read.
+linear struct Archive { unpacker: Unpacker, tar: tar.Reader, from: u64 = 0, len: u64 = 0 }
+
+fn Archive.open(path: str) -> Archive needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    Archive { unpacker: Unpacker.open(path)?, tar: tar.Reader.new() }
+}
+
+fn Archive.close(move a: Archive) needs { std.sys.Fs } {
+    let Archive { unpacker, tar: _, from: _, len: _ } = move a
+    unpacker.close()
+}
+
+fn Archive.step(mut a: Archive) -> tar.Step needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    loop {
+        let s = a.tar.next() catch { e => fail BadArchive { why: "it is damaged: ${std.text.show(e)}" } }
+        if !(s is .NeedMore) { return move s }
+        if a.unpacker.next()? { a.tar.push(a.unpacker.piece()) } else { a.tar.finish() }
+    }
+}
+
+/// Goes to the next ordinary file and gives its name. Links and folders are passed over.
+fn Archive.next_file(mut a: Archive) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    loop {
+        match move (a.step()?) {
+            .Entry { header } => if header.kind is .Regular { return .Some(header.path.clone()) }
+            .End => return .None
+            _ => ()
+        }
+    }
+}
+
+/// Reads on in the current file, for `data`. `false` at its end.
+fn Archive.more(mut a: Archive) -> bool needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    match a.step()? {
+        .Data { at, len } => { a.from = at; a.len = len; true }
+        _ => false
+    }
+}
+
+fn Archive.data(a: Archive) -> [u8] { a.tar.buffer()[a.from..a.from + a.len] }
+
+/// These files in full. Reading stops at the last of them.
+fn read_files(path: str, names: [str]) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, BadArchive } {
+    let a = Archive.open(path)?
+    defer Archive.close(move a)
+    let out: Map<str, Vec<u8>> = Map.new()
+    while out.len() < names.len() {
+        let .Some(name) = a.next_file()? else { break }
+        if ![n == name for n in names].contains(true) { continue }
+        let all = std.bytes.Bytes.new()
+        while a.more()? {
+            all.push_bytes(a.data())
+            if all.len() > SMALL_FILE { fail BadArchive { why: "$name is far too big" } }
+        }
+        out.insert(name, all.into_vec())
+    }
+    for n in names { if !out.contains(n) { fail BadArchive { why: "it has no $n" } } }
+    move out
+}
+
+/// Cuts one large JSON object into its members' values, however the text arrives. Only members that are
+/// objects themselves are given.
+struct Members { text: std.bytes.Bytes, at: u64 = 0, start: u64 = 0, depth: u64 = 0, quoted: bool = false, escaped: bool = false }
+
+fn Members.new() -> Members { Members { text: std.bytes.Bytes.new() } }
+
+fn Members.push(mut m: Members, chunk: [u8]) {
+    // What was handed out already is dropped once it is the larger part, so little more than one
+    // unfinished member is ever kept.
+    let keep = if m.depth >= 2 { m.start } else { m.at }
+    let left = m.text.len() - keep
+    if keep > 0 && keep >= left {
+        m.text.copy_within(0, keep, left)
+        m.text.truncate(left)
+        m.at -= keep
+        if m.depth >= 2 { m.start = 0 }
+    }
+    m.text.push_bytes(chunk)
+}
+
+/// Where the next complete member is in `text`, or nothing until more text arrives.
+fn Members.next(mut m: Members) -> Option<(u64, u64)> {
+    let b = m.text.view_of()
+    let i = m.at
+    let end = b.len()
+    while i < end {
+        let c = b[i]
+        i += 1
+        if m.quoted {
+            if m.escaped { m.escaped = false } else if c == '\\' { m.escaped = true } else if c == '"' { m.quoted = false }
+            continue
+        }
+        if c == '"' { m.quoted = true; continue }
+        if c == '{' || c == '[' {
+            m.depth += 1
+            if m.depth == 2 { m.start = i - 1 }
+        } else if (c == '}' || c == ']') && m.depth > 0 {
+            m.depth -= 1
+            if m.depth == 1 && c == '}' {
+                m.at = i
+                return .Some((m.start, i))
+            }
+        }
+    }
+    m.at = i
+    .None
+}
+
+/// True when the object that holds the members has been closed.
+fn Members.complete(m: Members) -> bool { m.depth == 0 && !m.quoted && m.at > 0 }

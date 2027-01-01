@@ -1,0 +1,73 @@
+namespace core
+
+fn who(id: i64, role: Role) -> Pilot { Pilot { id, name: "Pilot $id", role } }
+
+fn minutes(from: i64, to: i64) -> Span { Span { start: from * MINUTE_MS, stop: to * MINUTE_MS } }
+
+fn span(id: str, from: i64, to: i64, pilots: [Pilot]) -> SavedSpan {
+    SavedSpan { id: id.clone(), name: "Session $id", time: minutes(from, to), pilots: [p.clone() for p in pilots] }
+}
+
+fn crew() -> Vec<Pilot> { [who(1, .Miner), who(2, .Booster)] }
+
+fn found_ids(found: [Overlap]) -> str { std.text.join([o.session.id.clone() for o in found], ",") }
+
+fn ids(pilots: [Pilot]) -> str { std.text.join([ "${p.id}:${role_text(p.role)}" for p in pilots], ",") }
+
+test "a session whose pilots are all known has no extras" {
+    let found = overlaps(crew(), [span("a", 10, 20, [who(1, .Miner)])], minutes(0, 60))
+    assert found.len() == 1 && found[0].shared == [1] && found[0].extras.len() == 0
+}
+
+test "pilots outside the roster are listed" {
+    let found = overlaps(crew(), [span("a", 10, 20, [who(2, .Booster), who(9, .Cyno)])], minutes(0, 60))
+    assert found.len() == 1 && found[0].shared == [2] && ids(found[0].extras) == "9:Cyno"
+}
+
+test "sessions sharing no pilot are ignored" {
+    assert overlaps(crew(), [span("a", 10, 20, [who(7, .Miner), who(8, .Miner)])], minutes(0, 60)).len() == 0
+}
+
+test "sessions outside the window are ignored, those touching its ends are not, and the earliest comes first" {
+    let one = [who(1, .Miner)]
+    let sessions = [span("late", 60, 70, one), span("before", -30, -10, one), span("inside", 10, 20, one), span("early", -10, 0, one), span("after", 61, 90, one)]
+    assert found_ids(overlaps(crew(), sessions, minutes(0, 60))) == "early,inside,late"
+}
+
+test "joining rosters keeps known roles and takes new pilots once" {
+    let sessions = [span("a", 10, 20, [who(2, .Combat), who(9, .Cyno)]), span("b", 30, 40, [who(1, .Miner), who(9, .Miner)])]
+    assert ids(union_roster(crew(), overlaps(crew(), sessions, minutes(0, 60)))) == "1:Miner,2:Booster,9:Cyno"
+    let known = overlaps(crew(), [span("a", 10, 20, [who(1, .Miner)])], minutes(0, 60))
+    assert ids(union_roster(crew(), known)) == "1:Miner,2:Booster"
+}
+
+test "a declined session keeps its own time, cut to the window, for each shared pilot" {
+    let declined = [span("a", -10, 20, [who(1, .Miner), who(2, .Miner), who(9, .Miner)])]
+    let taken = exclusions(crew(), declined, minutes(0, 60))
+    assert taken.len() == 2 && taken[0].pilot == 1 && taken[1].pilot == 2
+    for x in taken { assert x.time == minutes(0, 20) && x.session == "a" }
+    assert exclusions(crew(), [span("a", 70, 80, [who(1, .Miner)])], minutes(0, 60)).len() == 0
+}
+
+test "exclusions come by pilot, then by start" {
+    let declined = [span("late", 40, 50, [who(1, .Miner), who(2, .Miner)]), span("early", 5, 15, [who(1, .Miner)])]
+    let taken = exclusions(crew(), declined, minutes(0, 60))
+    assert std.text.join([ "${x.pilot}${x.session}" for x in taken], ",") == "1early,1late,2late"
+}
+
+test "the latest session decides a pilot's role, in any order" {
+    let old = span("old", 0, 30, [who(1, .Miner), who(2, .Booster)])
+    let new = span("new", 100, 130, [who(1, .Cyno)])
+    for sessions in [[old.clone(), new.clone()], [new.clone(), old.clone()]] {
+        let roles = last_roles(sessions)
+        assert roles.lookup(1) == .Some(.Cyno) && roles.lookup(2) == .Some(.Booster) && roles.lookup(99) is .None
+    }
+    assert last_roles([]).len() == 0
+}
+
+test "sessions that began together are told apart by id" {
+    let a = span("aaa", 0, 30, [who(1, .Miner)])
+    let b = span("bbb", 0, 30, [who(1, .Combat)])
+    assert last_roles([a.clone(), b.clone()]).lookup(1) == .Some(.Combat)
+    assert last_roles([b.clone(), a.clone()]).lookup(1) == .Some(.Combat)
+}

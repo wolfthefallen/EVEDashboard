@@ -1,0 +1,55 @@
+/// What the game data says about ore, kept in memory because every mined line needs it.
+namespace core
+
+/// Ores and gases, and what ores are refined into.
+pub struct GameData {
+    priv ores: Map<i64, Product>
+    priv ids: Map<str, i64>
+    priv recipes: Map<i64, Vec<Material>>
+    priv names: Map<i64, str>
+}
+
+/// Game data that knows nothing yet.
+pub fn GameData.new() -> GameData {
+    GameData { ores: Map.new(), ids: Map.new(), recipes: Map.new(), names: Map.new() }
+}
+
+/// Adds an ore or a gas.
+pub fn GameData.add_ore(mut g: GameData, p: Product) {
+    let _ = g.ids.insert(std.text.lower(p.name), p.type_id)
+    let _ = g.ores.insert(p.type_id, p.clone())
+}
+
+/// Adds one material to an ore's recipe.
+pub fn GameData.add_material(mut g: GameData, ore: i64, m: Material, name: str) {
+    let list = g.recipes.lookup(ore) ?? []
+    list.push(m)
+    let _ = g.recipes.insert(ore, move list)
+    let _ = g.names.insert(m.type_id, name.clone())
+}
+
+/// The type id of an ore by its name in any letter case.
+pub fn GameData.type_id(g: GameData, name: str) -> Option<i64> { g.ids.lookup(std.text.lower(name)) }
+
+/// An ore by its type id.
+pub fn GameData.ore(g: GameData, type_id: i64) -> Option<Product> { g.ores.lookup(type_id) }
+
+/// What one batch of an ore gives. Empty for gas and for anything that cannot be refined.
+pub fn GameData.recipe(g: GameData, type_id: i64) -> Vec<Material> { g.recipes.lookup(type_id) ?? [] }
+
+/// The name of a refined material, or `#` and its number when it is not known.
+pub fn GameData.material_name(g: GameData, type_id: i64) -> str { g.names.lookup(type_id) ?? "#$type_id" }
+
+/// Every ore and gas, by type id.
+pub fn GameData.all_ores(g: GameData) -> Vec<Product> {
+    let out: Vec<Product> = [p.clone() for (_, p) in g.ores.entries()]
+    out.sort_by { a, b => a.type_id.cmp(b.type_id) }
+    move out
+}
+
+/// Every material any ore gives, by type id.
+pub fn GameData.material_ids(g: GameData) -> Vec<i64> {
+    let out: Vec<i64> = [id for (id, _) in g.names.entries()]
+    out.sort_by { a, b => a.cmp(b) }
+    move out
+}

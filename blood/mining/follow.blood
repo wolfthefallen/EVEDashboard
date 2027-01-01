@@ -1,0 +1,169 @@
+/// Follows every pilot's gamelog while EVE writes it.
+namespace mining
+
+/// One pilot's gamelogs: the one being read, and in `later` those after it, of which `done` had their turn.
+struct Track { pilot: i64, path: str, at: u64 = 0, lines: core.LineSplitter = core.LineSplitter.new(), later: Vec<str> = [], done: u64 = 0, trouble: bool = false }
+
+/// Reads what the clients add to the gamelogs in one folder. Every pilot with a gamelog is followed, also
+/// one who logs in later. Files are opened only while they are read, so EVE can do with them what it wants.
+pub struct Follower {
+    priv folder: str
+    priv changed: i64
+    priv known: Set<str>
+    priv tracks: Vec<Track>
+    /// The pilot whose turn it is in `read_some`.
+    priv turn: u64 = 0
+    /// How many bytes there were to read at the start, and how many have been read since.
+    pub total: u64 = 0
+    pub bytes: u64 = 0
+    /// The pilots' names, as far as their gamelogs give them.
+    pub names: Map<i64, str>
+}
+
+/// Starts with the gamelogs that can hold lines from the pilot's moment in `since` on, or from `others` for a
+/// pilot who is not in it: each pilot's last one from before that moment and all later ones, also those moved
+/// to a folder below. The first `look` reads them whole.
+pub fn Follower.start(folder: str, since: Map<i64, i64>, others: i64) -> Follower needs { std.sys.Fs, std.Log } {
+    let f = Follower { folder: folder.clone(), changed: folder_time(folder), known: Set.new(), tracks: [], names: Map.new() }
+    let logs = find_logs(folder, true)
+    for i in 0..logs.len() {
+        let _ = f.known.insert(std.text.lower(logs[i].name))
+        let from = since.lookup(logs[i].pilot) ?? others
+        // By name is by time, so a later one that also began before that moment replaces this one.
+        let replaced = logs[i + 1..].any { l => l.pilot == logs[i].pilot && l.started <= from }
+        if replaced { continue }
+        f.add(logs[i])
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(logs[i].path)
+        if st is .Some(s) { f.total += s.len }
+    }
+    f
+}
+
+fn folder_time(folder: str) -> i64 needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(folder)
+    if st is .Some(s) { s.modified.ns } else { 0 }
+}
+
+fn Follower.add(mut f: Follower, log: LogFile) {
+    for i in 0..f.tracks.len() {
+        if f.tracks[i].pilot == log.pilot { f.tracks[i].later.push(log.path.clone()); return }
+    }
+    f.tracks.push(Track { pilot: log.pilot, path: log.path.clone() })
+}
+
+/// The pilots being followed.
+pub fn Follower.pilots(f: Follower) -> Vec<i64> { [t.pilot for t in f.tracks] }
+
+/// A pilot being followed, and when the client last wrote something about them.
+@derive(Eq)
+pub struct Seen { pub pilot: i64, pub name: str, pub at: i64 }
+
+/// Everyone being followed whose gamelog names them, the last one seen first.
+pub fn Follower.seen(mut f: Follower) -> Vec<Seen> needs { std.sys.Fs } {
+    let out: Vec<Seen> = []
+    for i in 0..f.tracks.len() {
+        let pilot = f.tracks[i].pilot
+        // The client may have gone on to a newer file since the last look.
+        let path = if f.tracks[i].later.is_empty() { f.tracks[i].path.clone() } else { f.tracks[i].later[f.tracks[i].later.len() - 1].clone() }
+        if !f.names.contains(pilot) {
+            let name: Option<Option<str>> = try listener(path)
+            if name is .Some(.Some(n)) { let _ = f.names.insert(pilot, n.clone()) } else { continue }
+        }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+        if st is .Some(s) { out.push(Seen { pilot, name: f.names.lookup(pilot) ?? "", at: s.modified.ns / 1_000_000 }) }
+    }
+    out.sort_by { a, b => b.at.cmp(a.at) }
+    move out
+}
+
+/// Reads everything that was added since the last look and gives its mining lines, in the order they were
+/// written. The ores are not named yet. A file that cannot be read is a warning, once, and is tried again
+/// from the same place at the next look.
+pub fn Follower.look(mut f: Follower) -> Vec<core.MiningEvent> needs { std.sys.Fs, std.Log } {
+    let out: Vec<core.MiningEvent> = []
+    while !f.read_some(mut out, ALL) {}
+    move out
+}
+
+const ALL: u64 = 1_000_000_000_000
+
+/// A part of a look: reads about `room` bytes and adds their mining lines to `out`. `true` once everything is
+/// read; only then are the lines in order. For the first look, which can have months to read.
+pub fn Follower.read_some(mut f: Follower, mut out: Vec<core.MiningEvent>, room: u64) -> bool needs { std.sys.Fs, std.Log } {
+    if f.turn == 0 { f.find_new() }
+    let left = room
+    while f.turn < f.tracks.len() {
+        let i = f.turn
+        let had = out.len()
+        let before = left
+        let done = try read_on(mut f.tracks[i], mut out, mut left)
+        f.bytes += before - left
+        match done {
+            .Ok(whole) => {
+                f.tracks[i].trouble = false
+                if !whole { return false }
+            }
+            .Err(e) => {
+                if !f.tracks[i].trouble { std.Log.warn("The gamelog ${f.tracks[i].path} could not be read: ${std.text.show(e.kind)}") }
+                f.tracks[i].trouble = true
+            }
+        }
+        let pilot = f.tracks[i].pilot
+        if out.len() > had && !f.names.contains(pilot) {
+            let name: Option<Option<str>> = try listener(f.tracks[i].path)
+            if name is .Some(.Some(n)) { let _ = f.names.insert(pilot, n.clone()) }
+        }
+        f.turn += 1
+    }
+    f.turn = 0
+    // Lines of one second stay in the order they were read.
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    true
+}
+
+/// A new gamelog changes the folder's own time, so the folder is only listed when there may be one.
+fn Follower.find_new(mut f: Follower) needs { std.sys.Fs, std.Log } {
+    let time = folder_time(f.folder)
+    if time == f.changed { return }
+    f.changed = time
+    for log in find_logs(f.folder, false) { if f.known.insert(std.text.lower(log.name)) { f.add(log) } }
+}
+
+/// Reads one pilot's files until `left` bytes are used up. `true` when there is no more for now.
+fn read_on(mut t: Track, mut out: Vec<core.MiningEvent>, mut left: u64) -> bool needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    loop {
+        if !read_added(mut t, mut out, mut left)? { return false }
+        if t.done == t.later.len() { return true }
+        // The client has gone on to a new file, so the last line of this one is as complete as it gets.
+        let last = t.lines.rest()
+        if last.len() > 0 { take_line(last, t.pilot, mut out) }
+        t.path = t.later[t.done].clone()
+        t.done += 1
+        t.at = 0
+    }
+}
+
+fn read_added(mut t: Track, mut out: Vec<core.MiningEvent>, mut left: u64) -> bool needs { std.sys.Fs, std.Log } fails { std.sys.IoError } {
+    if std.sys.Fs.stat(t.path)?.len <= t.at { return true }
+    let fd = std.sys.Fs.open(t.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let piece = std.bytes.Bytes.new()
+    let pilot = t.pilot
+    loop {
+        if left == 0 { return false }
+        piece.clear()
+        let n = std.sys.Fs.read_at(fd, t.at, PIECE, mut piece)?
+        if n == 0 { return true }
+        t.lines.feed(piece.view_of()) { line => take_line(line, pilot, mut out) }
+        t.at += n
+        left = if n < left { left - n } else { 0 }
+    }
+}
+
+fn take_line(line: [u8], pilot: i64, mut out: Vec<core.MiningEvent>) needs { std.Log } {
+    match read_line(line, pilot) {
+        .Event(e) => out.push(e.clone())
+        .Absurd => std.Log.warn("This mining line cannot be right and was skipped: ${std.text.from_utf8_lossy(line)}")
+        .Other => ()
+    }
+}

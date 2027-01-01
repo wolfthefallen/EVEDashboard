@@ -1,0 +1,129 @@
+/// What a haul brings at every station: reading a pasted list, asking for prices, and what came of it.
+namespace evedashboard
+
+/// A haul to value. `serial` tells its answers from those for one before it.
+struct HaulAsk {
+    serial: u64 = 0
+    /// Copied from EVE; empty when `lines` holds the haul already.
+    text: str = ""
+    lines: Vec<market.HaulLine> = []
+    places: Vec<market.Place> = []
+    quit: bool = false
+}
+
+enum HaulNews {
+    /// What is in the haul, and the names nobody knows.
+    Read { serial: u64, lines: Vec<market.HaulLine>, missing: Vec<str> }
+    /// Today's prices at one station.
+    Spot { serial: u64, station: i64, prices: Vec<core.Price> }
+}
+
+/// One station's answer.
+struct Spot { station: i64, prices: Vec<core.Price> }
+
+struct Haul {
+    serial: u64 = 0
+    /// Where it came from, for the line under the figure.
+    from: str = ""
+    reading: bool = false
+    lines: Vec<market.HaulLine> = []
+    missing: Vec<str> = []
+    spots: Vec<Spot> = []
+    /// How many stations are asked.
+    asked: u64 = 0
+    /// The station whose prices are shown, or 0 for the best.
+    pick: i64 = 0
+    /// Why there is no haul, or empty.
+    note: str = ""
+}
+
+/// Begins with a new haul. The main loop sends it off.
+fn State.new_haul(mut s: State, from: str, text: str, move lines: Vec<market.HaulLine>) {
+    let serial = s.haul.serial + 1
+    // One without a region cannot be asked for its prices.
+    let places = [market.Place { station: st.id, region_id: st.region_id } for st in s.stations if st.region_id is .Some(_)]
+    let kept = [l.clone() for l in lines]
+    s.haul = Haul { serial, from: from.clone(), reading: !text.is_empty(), lines: move kept, asked: places.len() }
+    s.haul_ask = .Some(HaulAsk { serial, text: text.clone(), lines: move lines, places: move places })
+}
+
+/// The refined materials of a session, or of the ticked ones, as a haul.
+fn State.sell(mut s: State, several: bool) {
+    let list: Vec<core.Refined> = []
+    let from = s.open.name.clone()
+    if several {
+        let rows = s.picked()
+        list = core.sum_refined([s.sessions[i].total.worth.refined.clone() for i in rows])
+        from = "${rows.len()} sessions"
+    } else { list = s.open.stats.worth.refined.clone() }
+    let lines = [market.HaulLine { type_id: m.type_id, name: m.name.clone(), units: m.units } for m in list if m.units > 0]
+    if lines.is_empty() { s.haul = Haul { serial: s.haul.serial + 1, note: "There is nothing to sell in $from." } } else { s.new_haul(from, "", move lines) }
+    s.show_tab(.Sell)
+}
+
+/// Takes what the user copied in EVE.
+fn State.paste(mut s: State, text: Option<str>) {
+    match text {
+        .Some(t) => if std.text.trim(t).is_empty() { s.haul.note = "Nothing is copied. Copy your inventory in EVE first." } else { s.new_haul("what you pasted", t, []) }
+        .None => s.haul.note = "Windows did not give what is copied. Please try again."
+    }
+}
+
+fn State.take_haul(mut s: State, move n: HaulNews) {
+    match move n {
+        .Read { serial, lines, missing } => {
+            if serial != s.haul.serial { return }
+            s.haul.reading = false
+            s.haul.lines = move lines
+            s.haul.missing = move missing
+            if s.haul.lines.is_empty() { s.haul.asked = 0; s.haul.note = "None of what you copied is an item EVE knows. Copy your inventory in EVE, then paste." }
+        }
+        .Spot { serial, station, prices } => if serial == s.haul.serial { s.haul.spots.push(Spot { station, prices: move prices }) }
+    }
+}
+
+/// The worth at every station that has answered, the best first.
+fn Haul.worths(h: Haul, mode: core.PriceMode) -> Vec<market.HaulWorth> {
+    let all = [market.value_haul(h.lines, x.station, x.prices, mode) for x in h.spots]
+    market.best_first(mut all)
+    move all
+}
+
+/// Values one haul after the other. A newer one ends the work on the one before.
+fn haul_task(dir: str, hauls: std.sync.Channel<HaulAsk>, news: std.sync.Channel<News>) needs { core.Web, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    loop {
+        let waiting: Vec<HaulAsk> = []
+        match move (try hauls.recv()) { .Ok(a) => waiting.push(move a), .Err(_) => return }
+        let _ = hauls.drain(mut waiting)
+        for a in waiting { if a.quit { return } }
+        let last = waiting.len() - 1
+        let lines = [l.clone() for l in waiting[last].lines]
+        let serial = waiting[last].serial
+        if !waiting[last].text.is_empty() {
+            let found = try read_haul(dir, waiting[last].text)
+            match move found {
+                .Ok(r) => { lines = [l.clone() for l in r.lines]; tell(news, .Haul(.Read { serial, lines: r.lines.clone(), missing: r.missing.clone() })) }
+                .Err(x) => { std.Log.error("The game data cannot be read: ${why(x)}"); tell(news, .Haul(.Read { serial, lines: [], missing: [] })) }
+            }
+        }
+        let types = [l.type_id for l in lines]
+        if types.is_empty() { continue }
+        for at in waiting[last].places {
+            if hauls.len() > 0 { break }
+            tell(news, .Haul(.Spot { serial, station: at.station, prices: market.ask_prices(.Esi, at, types) }))
+        }
+    }
+}
+
+struct ReadHaul { lines: Vec<market.HaulLine>, missing: Vec<str> }
+
+fn read_haul(dir: str, text: str) -> ReadHaul needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    let out = ReadHaul { lines: [], missing: [] }
+    provide { sql.sqlite.Open(game_path(dir), trusted: true, busy_ms: store.WAIT_MS) } {
+        for l in core.parse_paste(text) {
+            if sde.find_type(l.name)? is .Some(id) { out.lines.push(market.HaulLine { type_id: id, name: l.name.clone(), units: l.units }) } else { out.missing.push(l.name.clone()) }
+        }
+    }
+    out.lines = market.merge_haul(out.lines)
+    move out
+}

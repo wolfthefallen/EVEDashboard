@@ -1,0 +1,156 @@
+namespace core
+
+fn at(y: u64, mo: u64, d: u64, h: u64, mi: u64, s: u64) -> i64 { moment(y, mo, d, h, mi, s) ?? -1 }
+
+test "a moment is refused when the calendar has no such date or time" {
+    assert at(1970, 1, 1, 0, 0, 0) == 0
+    assert at(2026, 4, 28, 23, 41, 45) == 1_777_419_705_000
+    assert at(2024, 2, 29, 0, 0, 0) > 0
+    assert moment(2026, 2, 29, 0, 0, 0) is .None
+    assert moment(2026, 13, 1, 0, 0, 0) is .None
+    assert moment(2026, 1, 1, 24, 0, 0) is .None
+    assert moment(2026, 1, 1, 0, 60, 0) is .None
+    assert moment(0, 1, 1, 0, 0, 0) is .None
+}
+
+test "stored times keep three decimals and read back" {
+    let t = at(2026, 5, 5, 22, 10, 35) + 203
+    assert iso(t) == "2026-05-05T22:10:35.203Z"
+    assert iso(0) == "1970-01-01T00:00:00.000Z"
+    assert iso(-1) == "1969-12-31T23:59:59.999Z"
+    assert parse_iso("2026-05-05T22:10:35.203Z")? == t
+    assert parse_iso("2026-05-05T22:10:35.2039999+00:00")? == t
+    assert parse_iso("2026-05-06T00:10:35.203+02:00")? == t
+    assert (try parse_iso("yesterday")).ok() is .None
+}
+
+test "a day is a UTC day, before 1970 too" {
+    assert day_number(DAY_MS - 1) == 0
+    assert day_number(DAY_MS) == 1
+    assert day_number(-1) == -1
+    assert iso_day(day_number(at(2026, 10, 11, 23, 59, 59))) == "2026-10-11"
+}
+
+test "roles are stored letter for letter" {
+    for r in [Role.Miner, Role.Booster, Role.Cyno, Role.Combat] { assert role_from(role_text(r)) == .Some(r) }
+    for bad in ["miner", "MINER", "MiNeR", "Hauler", "", "  "] { assert role_from(bad) is .None }
+}
+
+test "a span includes both ends" {
+    let s = Span { start: 1000, stop: 5000 }
+    assert s.covers(1000) && s.covers(5000) && s.covers(3000)
+    assert !s.covers(999) && !s.covers(5001)
+    assert s.length() == 4000
+    assert Span { start: 7, stop: 7 }.covers(7)
+}
+
+test "type id 0 is a real id" {
+    let e = MiningEvent { kind: .Tick, at: 0, pilot: 1, ore: "#System", type_id: .Some(0), units: 100 }
+    assert e.type_id == .Some(0)
+}
+
+test "a session id is the same everywhere" {
+    assert session_id("a", "b") == "f04cdced9736a69da6103f08a4daaf8c485dd481217d218a1b4993c8c3968e13"
+    let a = session_id("2026-05-05 KDG-TA", "2026-05-05T22:10:35.203Z")
+    assert a == session_id("2026-05-05 KDG-TA", "2026-05-05T22:10:35.203Z")
+    assert a != session_id("2026-05-05 KDG-TA", "2026-05-05T22:10:35.204Z")
+    assert is_session_id(a)
+}
+
+test "the separator keeps the name apart from the time" {
+    assert session_id("ab", "c") != session_id("a", "bc")
+}
+
+test "only 64 lowercase hex characters look like an id" {
+    assert is_session_id(NO_SESSION)
+    assert !is_session_id("5")
+    assert !is_session_id("")
+    assert !is_session_id("F04CDCED9736A69DA6103F08A4DAAF8C485DD481217D218A1B4993C8C3968E13")
+    assert !is_session_id("f04cdced9736a69da6103f08a4daaf8c485dd481217d218a1b4993c8c3968e1")
+    assert !is_session_id("g04cdced9736a69da6103f08a4daaf8c485dd481217d218a1b4993c8c3968e13")
+}
+
+test "only a higher version is newer" {
+    for (have, tag) in [("0.1.0.0", "v0.2.0"), ("0.9.9.0", "v1.0.0"), ("0.1.0.0", "v0.1.1"), ("1.2.3.0", "v1.2.4"), ("0.1.0.0", "v0.2.0-beta"), ("0.1.9", "0.1.10"), ("0.1.0", "0.2"), ("0.2.0-beta.1", "v0.2.0"), ("0.2.0-beta.1", "v0.2.1")] {
+        assert is_newer(have, tag)
+    }
+    for (have, tag) in [("0.1.0.0", "v0.1.0"), ("0.1.0.0", "0.1.0"), ("0.1.0", "v0.1.0"), ("0.2.0.0", "v0.1.0"), ("1.0.0.0", "v0.9.9"), ("0.1.0.0", "v0.1.0+build5"), ("0.1.0", "0.1.0.7"), ("0.2.0-beta.1", "v0.2.0-beta.2"), ("0.2.0", "v0.2.0-beta.1"), ("0.2.0-beta.1", "v0.1.9")] {
+        assert !is_newer(have, tag)
+    }
+    for tag in ["", "   ", "v", "latest", "abc", "v1", "1.", ".5", "1..2", "1.2.3.4.5"] { assert !is_newer("0.1.0.0", tag) }
+}
+
+test "a price is picked for the mode, and split takes what there is" {
+    assert pick_price(.Some(10.0), .Some(20.0), .Buy) == .Some(10.0)
+    assert pick_price(.Some(10.0), .Some(20.0), .Sell) == .Some(20.0)
+    assert pick_price(.Some(10.0), .Some(20.0), .Split) == .Some(15.0)
+    assert pick_price(.Some(10.0), .None, .Split) == .Some(10.0)
+    assert pick_price(.None, .Some(20.0), .Split) == .Some(20.0)
+    assert pick_price(.None, .Some(20.0), .Buy) is .None
+    assert pick_price(.None, .None, .Split) is .None
+}
+
+test "a price of zero is a gap" {
+    assert !usable_price(.None) && !usable_price(.Some(0.0)) && !usable_price(.Some(-1.0)) && usable_price(.Some(0.01))
+    assert price_covers(.Some(1.0), .None, .Buy) && !price_covers(.Some(0.0), .Some(5.0), .Buy)
+    assert price_covers(.None, .Some(1.0), .Sell) && !price_covers(.Some(5.0), .None, .Sell)
+    assert price_covers(.Some(1.0), .None, .Split) && price_covers(.None, .Some(1.0), .Split)
+    assert !price_covers(.Some(0.0), .None, .Split)
+}
+
+const AS_OF: i64 = 1_777_732_245_000
+
+test "name tokens are English and UTC" {
+    let as_of = at(2026, 5, 2, 14, 30, 45)
+    let nobody: Vec<str> = []
+    assert as_of == AS_OF
+    assert expand_name("", nobody, as_of, .None) == ""
+    assert expand_name("Mining Run", ["Alice"], as_of, .None) == "Mining Run"
+    assert expand_name("Run on {{$$DATE}}", nobody, as_of, .None) == "Run on 2026-05-02"
+    assert expand_name("Started at {{$$TIME}}", nobody, as_of, .None) == "Started at 14:30"
+    assert expand_name("{{$$DATETIME}} session", nobody, as_of, .None) == "2026-05-02 14:30 session"
+    assert expand_name("With {{$$CHARS}}", ["Alice", "Bob", "Carol"], as_of, .None) == "With Alice, Bob, Carol"
+    assert expand_name("Run {{$$UNKNOWN}} now", nobody, as_of, .None) == "Run {{$$UNKNOWN}} now"
+    assert expand_name("{{$$DATE}} {{$$TIME}} mining with {{$$CHARS}}", ["Alice", "Bob"], as_of, .None) == "2026-05-02 14:30 mining with Alice, Bob"
+    assert expand_name("{{$$STARTDATE}}/{{$$ENDDATE}}/{{$$YYYY}} {{$$DOW}}", nobody, as_of, .None) == "2May/2May/2026 Sat"
+}
+
+test "name tokens of a window" {
+    let nobody: Vec<str> = []
+    let long = Span { start: at(2026, 8, 16, 19, 0, 0), stop: at(2026, 8, 19, 21, 30, 0) }
+    assert expand_name("{{$$STARTDATE}} - {{$$ENDDATE}} {{$$YYYY}} history", nobody, AS_OF, .Some(long)) == "16Aug - 19Aug 2026 history"
+    let sunday = at(2026, 10, 11, 14, 0, 0)
+    let daily = "{{$$DATE}} {{$$DOW}} history{{$$OVERNIGHT}}"
+    let same_day = Span { start: sunday, stop: at(2026, 10, 11, 18, 30, 0) }
+    assert expand_name(daily, nobody, sunday, .Some(same_day)) == "2026-10-11 Sun history"
+    let overnight = Span { start: sunday, stop: at(2026, 10, 12, 2, 30, 0) }
+    assert expand_name(daily, nobody, sunday, .Some(overnight)) == "2026-10-11 Sun history (ends 12Oct)"
+    let ten_minutes = Span { start: at(2026, 10, 11, 23, 55, 0), stop: at(2026, 10, 12, 0, 5, 0) }
+    assert expand_name("{{$$OVERNIGHT}}", nobody, sunday, .Some(ten_minutes)) == " (ends 12Oct)"
+}
+
+fn pasted(text: str) -> str { std.text.join([ "${l.name}=${l.units}" for l in parse_paste(text)], ";") }
+
+test "a pasted inventory" {
+    assert pasted("Tritanium\t1000\tMineral\tMaterial\nPyerite\t250\tMineral\tMaterial") == "Tritanium=1000;Pyerite=250"
+    assert pasted("Veldspar\t1,234,567") == "Veldspar=1234567"
+    assert pasted("Veldspar\t1.000.000") == "Veldspar=1000000"
+    assert pasted("Veldspar\t1\u{a0}000\r\n") == "Veldspar=1000"
+    assert pasted("Rifter\t\tFrigate") == "Rifter=1"
+}
+
+test "a typed list" {
+    assert pasted("Tritanium 500") == "Tritanium=500"
+    assert pasted("Tritanium x500") == "Tritanium=500"
+    assert pasted("Dark Ochre 250") == "Dark Ochre=250"
+    assert pasted("Rifter") == "Rifter=1"
+    assert pasted("Compressed Veldspar") == "Compressed Veldspar=1"
+    assert pasted("Veldspar 99999999999999999999999") == "Veldspar 99999999999999999999999=1"
+    assert pasted("Veldspar 0") == "Veldspar 0=1"
+}
+
+test "blank pasted lines are skipped and the order stays" {
+    assert pasted("\nTritanium\t100\n\n  \nPyerite\t200\n") == "Tritanium=100;Pyerite=200"
+    assert pasted("") == ""
+    assert pasted("   \n  \n") == ""
+}

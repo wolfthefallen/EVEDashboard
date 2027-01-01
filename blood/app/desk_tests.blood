@@ -1,0 +1,115 @@
+namespace evedashboard
+
+fn row(id: str, start: i64, hay: str) -> SessionRow { SessionRow { id: id.clone(), name: id.clone(), start, hay: hay.clone() } }
+
+fn worth_total(secs: f64, isk: f64) -> reporting.Total {
+    reporting.Total { secs, worth: core.Worth { isk, refined: [core.Refined { type_id: 34, name: "Tritanium", units: isk.to_i64(), isk }] } }
+}
+
+fn order_of(s: State) -> str { std.text.join([s.sessions[i].id.clone() for i in s.shown_rows()], " ") }
+
+/// Three sessions, the newest first; the last one went into another.
+fn three() -> State {
+    let s = State { tab: .Sessions }
+    let old = row("c", 1_000, "c korva")
+    old.archived = true
+    take(mut s, .Sessions([row("a", 3_000, "kylixium evening 30 dec korva tann"), row("b", 2_000, "b korva"), move old], 3))
+    s
+}
+
+test "search needs every word, in any letter case and order, and finds ores too" {
+    let r = row("a", 0, "evening 30 dec korva tann")
+    r.ores = "kylixium iii-grade"
+    assert matches(r, words_of(""))
+    assert matches(r, words_of("  Korva   kylix "))
+    assert !matches(r, words_of("korva gneiss"))
+}
+
+test "the list is by date, by worth, by rate and by length" {
+    let s = three()
+    assert order_of(s) == "a b" && s.desk.left == 3
+    take(mut s, .Totals(Totals { id: "a", total: worth_total(3600.0, 100.0), ores: "x", left: 2 }))
+    take(mut s, .Totals(Totals { id: "b", total: worth_total(7200.0, 150.0), ores: "x", left: 1 }))
+    take(mut s, .Totals(Totals { id: "gone", total: worth_total(1.0, 1.0), ores: "", left: 0 }))
+    send(mut s, .Desk(.Sort(.Isk)))
+    assert order_of(s) == "b a"
+    send(mut s, .Desk(.Sort(.Rate)))
+    assert order_of(s) == "a b"
+    send(mut s, .Desk(.Sort(.Longest)))
+    assert order_of(s) == "b a"
+    send(mut s, .Desk(.Archived(true)))
+    assert order_of(s) == "b a c"
+    send(mut s, .Find("30 dec"))
+    assert order_of(s) == "a"
+}
+
+test "all time leaves archived sessions out, and a new list keeps what is known" {
+    let s = three()
+    for id in ["a", "b", "c"] { take(mut s, .Totals(Totals { id: id.clone(), total: worth_total(3600.0, 100.0), ores: "scordite", left: 0 })) }
+    s.add_up()
+    assert s.desk.count == 2 && s.desk.all.worth.isk == 200.0 && s.desk.all.secs == 7200.0 && s.desk.since == 2_000
+    take(mut s, .Sessions([row("n", 9_000, "n"), row("a", 3_000, "a")], 1))
+    s.add_up()
+    assert s.desk.count == 2 && s.desk.all.worth.isk == 100.0
+    assert !s.sessions[0].ready && s.sessions[1].ready && s.sessions[1].ores == "scordite"
+}
+
+test "the newest session opens by itself, and only when none is open" {
+    let s = three()
+    assert s.want_session == .Some("a") && s.desk.at == "a"
+    s.want_session = .None
+    send(mut s, .Go(.Live))
+    send(mut s, .Go(.Sessions))
+    assert s.want_session is .None
+}
+
+test "two ticks compare, and opening one keeps them" {
+    let s = three()
+    send(mut s, .Desk(.Tick("b")))
+    assert s.desk.pane == .One
+    send(mut s, .Desk(.Tick("a")))
+    assert s.desk.pane == .Compare && s.picked() == [1u64, 0]
+    send(mut s, .Open("a"))
+    assert s.desk.pane == .One && s.desk.ticks.len() == 2 && s.desk.deep
+    send(mut s, .Desk(.Compare))
+    assert s.desk.pane == .Compare
+    // One that is gone is no longer ticked.
+    take(mut s, .Sessions([row("a", 3_000, "a")], 0))
+    assert s.desk.ticks.len() == 1 && s.desk.pane == .One
+    send(mut s, .Desk(.Untick))
+    assert s.desk.ticks.is_empty()
+}
+
+test "the arrow keys walk through what the list shows, and stop at its ends" {
+    let s = three()
+    for (down, id) in [(true, "b"), (true, "b"), (false, "a"), (false, "a")] {
+        send(mut s, .Desk(.Step(down)))
+        assert s.want_session is .Some(w) && w == id
+    }
+}
+
+test "a page in its own window is brought forward, not opened twice" {
+    let s = State {}
+    send(mut s, .Go(.Crystals))
+    send(mut s, .Pop(.Sell))
+    send(mut s, .Pop(.Sell))
+    assert s.out == [Win.Sell]
+    s.open.stats.worth.refined = [core.Refined { type_id: 34, name: "Tritanium", units: 10, isk: 1.0 }]
+    send(mut s, .Sell(false))
+    assert s.tab == .Crystals && s.wants == [Want.Front(.Sell)]
+    send(mut s, .Unpop(.Sell))
+    send(mut s, .Sell(false))
+    assert s.tab == .Sell && s.out.is_empty()
+}
+
+test "a strip of many short runs is cut into equal pieces" {
+    let few = [core.Stretch { start: 0, stop: .Some(50), pause: false }, core.Stretch { start: 50, stop: .Some(75), pause: true }, core.Stretch { start: 75, stop: .None, pause: false }]
+    assert mined_parts(few, 0, 100) == [(0.0, 0.5), (0.75, 1.0)] && mined_parts([], 5, 5).is_empty()
+    let many: Vec<core.Stretch> = []
+    for i in 0..600i64 {
+        many.push(core.Stretch { start: i * 1000, stop: .Some(i * 1000 + 800), pause: false })
+        many.push(core.Stretch { start: i * 1000 + 800, stop: .Some(i * 1000 + 1000), pause: true })
+    }
+    let parts = mined_parts(many, 0, 600_000)
+    assert parts.len() == 1 && parts[0].0 == 0.0 && parts[0].1 == 1.0
+}

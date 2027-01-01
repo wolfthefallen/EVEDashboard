@@ -1,0 +1,139 @@
+/// Reads one line of a gamelog.
+namespace mining
+
+/// What a line turned out to be.
+pub enum Line {
+    /// No mining line: chat, jumps, combat and the rest.
+    Other
+    Event(core.MiningEvent)
+    /// A mining line with a number no hold could take. Worth a warning.
+    Absurd
+}
+
+const TICK: str = "You mined <font size=12><color="
+const TICK_UNITS: str = "<color="
+const CRIT: str = "You mined an additional <color="
+const UNITS_OF: str = "><font size=10> units of <color="
+const NAME: str = "><font size=12>"
+const RESIDUE: str = "Additional <font size=12><color="
+const DEPLETED: str = "><font size=10> units depleted from asteroid as residue"
+
+/// Reads a line written by the client of `pilot`. The ore's type id is left out: only the game data
+/// knows it, see `OreNames`.
+pub fn read_line(line: [u8], pilot: i64) -> Line {
+    // Almost every line fails this one test, so it comes before everything else.
+    if std.bytes.find(line, 0, line.len(), b"(mining)") == line.len() { return .Other }
+    let .Some(at) = stamp(line) else { return .Other }
+    let absurd = false
+    for kind in [core.EventKind.Crit, core.EventKind.Tick, core.EventKind.Residue] {
+        let .Some(found) = search(line, kind) else { continue }
+        let .Some(units) = found.units else { absurd = true; continue }
+        return .Event(core.MiningEvent { kind, at, pilot, ore: found.ore.clone(), type_id: .None, units })
+    }
+    if absurd { .Absurd } else { .Other }
+}
+
+/// `[ 2026.04.28 23:41:45 ]` at the start of a line. Nothing when it is not a real moment.
+fn stamp(line: [u8]) -> Option<i64> {
+    if line.len() == 0 || line[0] != '[' { return .None }
+    let p = blanks(line, 1)
+    if p + 19 > line.len() || line[p + 4] != '.' || line[p + 7] != '.' || line[p + 10] != ' ' || line[p + 13] != ':' || line[p + 16] != ':' { return .None }
+    let end = blanks(line, p + 19)
+    if end == line.len() || line[end] != ']' { return .None }
+    core.moment(
+        core.digits(line, p, p + 4)?,
+        core.digits(line, p + 5, p + 7)?,
+        core.digits(line, p + 8, p + 10)?,
+        core.digits(line, p + 11, p + 13)?,
+        core.digits(line, p + 14, p + 16)?,
+        core.digits(line, p + 17, p + 19)?,
+    )
+}
+
+struct Found { units: Option<i64>, ore: str }
+
+/// Looks for the wording of one kind anywhere in the line, in any letter case.
+fn search(line: [u8], kind: core.EventKind) -> Option<Found> {
+    let opening = match kind {
+        .Tick => TICK
+        .Crit => CRIT
+        .Residue => RESIDUE
+    }
+    for from in 0..line.len() {
+        if same(line, from, opening) && wording(line, from + opening.len(), kind) is .Some(f) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// The rest of a line whose opening words end at `at`, just inside its first colour tag.
+fn wording(line: [u8], at: u64, kind: core.EventKind) -> Option<Found> {
+    let from = tag_end(line, at)? + 1
+    // A crit writes its colour before the text size, the other two after.
+    let first = if kind is .Crit {
+        if !same(line, from - 1, NAME) { return .None }
+        from - 1 + NAME.len()
+    } else {
+        from
+    }
+    let p = first
+    while p < line.len() && std.text.is_ascii_digit(line[p]) { p += 1 }
+    if p == first || !same(line, p, TICK_UNITS) { return .None }
+    let units = amount(line[first..p])
+    let after = tag_end(line, p + TICK_UNITS.len())?
+    if kind is .Residue { return if same(line, after, DEPLETED) { .Some(Found { units, ore: "" }) } else { .None } }
+    if !same(line, after, UNITS_OF) { return .None }
+    let name = tag_end(line, after + UNITS_OF.len())?
+    if !same(line, name, NAME) { return .None }
+    let start = name + NAME.len()
+    let end = std.bytes.find_byte3(line, start, line.len(), '<', '\r', '\n')
+    if end == start { return .None }
+    .Some(Found { units, ore: std.text.from_utf8_lossy(line[start..end]).trim() })
+}
+
+/// Where the `>` of a tag is, when something stands before it.
+fn tag_end(line: [u8], from: u64) -> Option<u64> {
+    if from >= line.len() { return .None }
+    let end = std.bytes.find_byte(line, from, line.len(), '>')
+    if end == line.len() || end == from { .None } else { .Some(end) }
+}
+
+fn same(line: [u8], at: u64, words: str) -> bool {
+    at + words.len() <= line.len() && std.bytes.eq_ignore_ascii_case(line, at, at + words.len(), words)
+}
+
+fn blanks(line: [u8], from: u64) -> u64 {
+    let p = from
+    while p < line.len() && std.text.is_ascii_space(line[p]) { p += 1 }
+    p
+}
+
+fn amount(word: [u8]) -> Option<i64> {
+    let n: i64 = 0
+    for c in word {
+        n = n.checked_mul(10) catch { std.Overflow { .. } => return .None }
+        n = n.checked_add((c - '0').to_i64()) catch { std.Overflow { .. } => return .None }
+    }
+    .Some(n)
+}
+
+/// Gives mined ore its type id.
+pub struct OreNames {
+    /// The game data it goes by.
+    pub known: core.GameData
+    priv unknown: Set<str>
+}
+
+/// Names ore with this game data.
+pub fn OreNames.new(move known: core.GameData) -> OreNames { OreNames { known: move known, unknown: Set.new() } }
+
+/// Fills in the event's type id. An ore the game data does not know keeps none, with one warning for
+/// each name.
+pub fn OreNames.name(mut o: OreNames, mut e: core.MiningEvent) needs { std.Log } {
+    if e.kind is .Residue { return }
+    e.type_id = o.known.type_id(e.ore)
+    let key = std.text.lower(e.ore)
+    if e.type_id is .None && !o.unknown.contains(key) {
+        std.Log.warn("The game data has no ore named '${e.ore}'. It is not recorded.")
+        let _ = o.unknown.insert(move key)
+    }
+}

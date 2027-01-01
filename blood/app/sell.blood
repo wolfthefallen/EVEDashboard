@@ -1,0 +1,134 @@
+/// Sell: where a haul brings the most.
+namespace evedashboard
+
+const MODES: [core.PriceMode; 3] = [core.PriceMode.Buy, core.PriceMode.Sell, core.PriceMode.Split]
+
+fn mode_segs(s: State, mut v: ui.View<Msg>, p: Pal) {
+    let at: u64 = match s.set.price_mode { .Buy => 0, .Sell => 1, .Split => 2 }
+    segs(mut v, p, "mode", ["Buy orders", "Sell orders", "Split"], at, [Msg.Set(.PriceMode(MODES[0])), Msg.Set(.PriceMode(MODES[1])), Msg.Set(.PriceMode(MODES[2]))])
+}
+
+fn State.station(s: State, id: i64) -> (str, str) {
+    for x in s.stations { if x.id == id { return (x.system.clone(), x.name.clone()) } }
+    ("#$id", "")
+}
+
+/// The station to show the prices of: the picked one, or the best.
+fn Haul.focus(h: Haul, all: [market.HaulWorth]) -> Option<u64> {
+    if all.is_empty() { return .None }
+    for i in 0..all.len() { if all[i].station == h.pick { return .Some(i) } }
+    .Some(0)
+}
+
+/// What is going on or went wrong, or empty.
+fn haul_line(s: State) -> str {
+    let h = s.haul
+    if h.reading { return "Reading what you copied" }
+    if h.spots.len() < h.asked { return "Asking for prices, ${h.spots.len()} of ${h.asked} stations" }
+    ""
+}
+
+fn sell_page(s: State, mut v: ui.View<Msg>, p: Pal, own: bool) {
+    if s.store != .Open { no_store(s, mut v, p); return }
+    // `cmd` is the Ctrl key on Windows. No field here takes Ctrl+V for itself.
+    v.key(.Char { ch: 118 }, ui.Mods { cmd: true }, .Ask(.Paste))
+    let w = v.width()
+    let narrow = p.narrow(w)
+    let side: f32 = if narrow { 16.0 } else { 28.0 }
+    let inner = w - side * 2.0
+    let h = s.haul
+    let all = h.worths(s.set.price_mode)
+    v.scroll("sell", ui.Box { h: .Fill, gap: 22.0, pad: ui.Insets.xy(side, 20.0) }) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            sell_head(s, all, mut v, p)
+            if !narrow { mode_segs(s, mut v, p); pop_btn(mut v, p, .Sell, own) }
+        }
+        if narrow { mode_segs(s, mut v, p) }
+        v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            btn(mut v, p, "a", "Paste from EVE", true, .Ask(.Paste))
+            btn(mut v, p, "b", "Pick sessions", false, .Go(.Sessions))
+            if !narrow { say(mut v, p, "c", "Copy your inventory in EVE, then press Ctrl+V anywhere here", 12.5, ui.FACE_REGULAR, p.faint) }
+        }
+        if !h.note.is_empty() { say(mut v, p, "note", h.note, 13.0, ui.FACE_REGULAR, p.warn) }
+        if !h.missing.is_empty() { say(mut v, p, "miss", "Not found: ${std.text.join([m.clone() for m in h.missing], ", ")}", 13.0, ui.FACE_REGULAR, p.warn) }
+        if h.lines.is_empty() { return }
+        let hw = if narrow { inner } else { smaller((inner - 40.0) * 0.55, HUBS_MOST * p.z) }
+        let mw = if narrow { inner } else { p.table(inner - 40.0 - hw) }
+        if narrow { hubs(s, all, mut v, hw, p); haul_items(s, all, mut v, mw, p) } else {
+            v.row("body", ui.Box { gap: 40.0 }) { mut v =>
+                hubs(s, all, mut v, hw, p)
+                haul_items(s, all, mut v, mw, p)
+            }
+        }
+    }
+}
+
+fn sell_head(s: State, all: [market.HaulWorth], mut v: ui.View<Msg>, p: Pal) {
+    let h = s.haul
+    v.col("x", ui.Box { gap: 2.0 }) { mut v =>
+        if h.lines.is_empty() {
+            say(mut v, p, "a", "What is a haul worth?", 24.0, NUM_BOLD, p.text)
+            say(mut v, p, "c", if h.reading { haul_line(s) } else { "Paste it from EVE or pick sessions, and see where it sells best." }, 13.0, ui.FACE_REGULAR, p.dim)
+            return
+        }
+        if h.focus(all) is .Some(i) {
+            let (place, _) = s.station(all[i].station)
+            v.row("n", ui.Box { w: .Hug, gap: 8.0, align: .Baseline }) { mut v =>
+                say(mut v, p, "a", core.glance(all[i].isk), 40.0, NUM_BOLD, p.good)
+                say(mut v, p, "b", "in $place", 16.0, ui.FACE_REGULAR, p.text)
+            }
+        } else { say(mut v, p, "a", "Haul", 40.0, NUM_BOLD, p.text) }
+        let n = h.lines.len()
+        let busy = haul_line(s)
+        say(mut v, p, "c", "Haul from ${h.from}, ${if n == 1 { "1 item" } else { "$n items" }}${if busy.is_empty() { "" } else { ". $busy" }}", 13.0, ui.FACE_REGULAR, p.dim)
+    }
+}
+
+/// The widest the list of stations gets, at normal text size.
+const HUBS_MOST: f32 = 720.0
+
+/// The stations, the best on top. A click shows that station's prices.
+fn hubs(s: State, all: [market.HaulWorth], mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let best = if all.is_empty() { 0.0 } else { all[0].isk }
+    let shown = s.haul.focus(all) ?? 0
+    v.col("hubs", ui.Box { w: .Fixed { pt: w }, gap: 0.0 }) { mut v =>
+        v.row("h", ui.Box { h: p.px(28.0), gap: 12.0, align: .Center }) { mut v =>
+            cell(mut v, p, "a", "Best place to sell", .Fill, 12.0, ui.FACE_REGULAR, p.dim, false)
+            cell(mut v, p, "b", "Compared", p.px(72.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+            cell(mut v, p, "c", "Total", p.px(72.0), 12.0, ui.FACE_REGULAR, p.dim, true)
+        }
+        for i in 0..all.len() {
+            let x = all[i]
+            let (system, name) = s.station(x.station)
+            let none = x.unpriced == x.lines.len()
+            rule(mut v, p, "l$i")
+            let st = v.style(ui.Style { hover_bg: .Some(p.hover), bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(ui.Color.clear()), pressed_border: .Some(p.ice) })
+            v.col("o${x.station}", ui.Box { h: p.px(62.0), gap: 8.0, justify: .Center, style: st }) { mut v =>
+                v.on_click(.Spot(x.station))
+                v.describe_label("Prices in $system")
+                v.row("r", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    v.row("n", ui.Box { gap: 8.0, align: .Baseline }) { mut v =>
+                        say(mut v, p, "a", system, 15.0, ui.FACE_SEMIBOLD, if i == shown { p.ice } else { p.text })
+                        if w > 500.0 * p.z { cell(mut v, p, "b", name, .Fill, 12.0, ui.FACE_REGULAR, p.faint, false) }
+                    }
+                    cell(mut v, p, "d", if none { "" } else if i == 0 { "Best" } else { "-${core.glance(best - x.isk)}" }, p.px(72.0), 14.0, NUM, if i == 0 { p.good } else { p.dim }, true)
+                    cell(mut v, p, "t", if none { "No prices" } else { core.glance(x.isk) }, p.px(72.0), if none { 13.0 } else { 17.0 }, if none { ui.FACE_REGULAR } else { NUM }, if none { p.faint } else { p.text }, true)
+                }
+                meter(mut v, "b", w - 2.0, 4.0, share(x.isk, best), if i == 0 { p.good } else { p.ice }, p.line)
+            }
+        }
+    }
+}
+
+/// What each item brings at the station shown.
+fn haul_items(s: State, all: [market.HaulWorth], mut v: ui.View<Msg>, w: f32, p: Pal) {
+    let .Some(i) = s.haul.focus(all) else { return }
+    let x = all[i]
+    let (place, _) = s.station(x.station)
+    let list = [core.Refined { type_id: l.line.type_id, name: l.line.name.clone(), units: l.line.units, isk: l.isk ?? 0.0 } for l in x.lines]
+    list.sort_by { a, b => if a.isk == b.isk { b.units.cmp(a.units) } else if a.isk > b.isk { .Less } else { .Greater } }
+    v.col("items", ui.Box { w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
+        materials("In $place", list, x.isk, mut v, w, p)
+        if x.unpriced > 0 { say(mut v, p, "un", if x.unpriced == 1 { "1 item has no price there and is not counted." } else { "${x.unpriced} items have no price there and are not counted." }, 12.5, ui.FACE_REGULAR, p.warn) }
+    }
+}

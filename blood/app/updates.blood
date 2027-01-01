@@ -1,0 +1,44 @@
+/// Is there a newer version of the app? Asked once at the start; the browser only opens when the user says so.
+namespace evedashboard
+
+const LATEST_URL: str = "https://api.github.com/repos/wolfthefallen/EVEDashboard/releases/latest"
+
+/// A published version.
+@derive(Eq)
+struct Release { tag: str, url: str }
+
+/// What is known about newer versions.
+@derive(Eq)
+enum Newest {
+    /// Not asked yet, or GitHub could not be asked.
+    Unknown
+    Current
+    Newer(Release)
+}
+
+/// Asks GitHub whether something newer than `running` is published.
+fn newest_release(running: str) -> Newest needs { core.Web, std.Log } {
+    let a = core.Web.get(LATEST_URL, "EVEDashboard-UpdateCheck", ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"]) catch {
+        core.NoAnswer { why } => {
+            std.Log.warn("GitHub gave no answer about newer versions: $why.")
+            return .Unknown
+        }
+    }
+    if a.status == 404 { std.Log.info("GitHub has no published version yet."); return .Current }
+    if a.status != 200 { std.Log.warn("GitHub answered ${a.status} about newer versions."); return .Unknown }
+    let r = read_release(a.body) catch {
+        std.json.Bad { .. } => {
+            std.Log.warn("GitHub's answer about newer versions cannot be read.")
+            return .Unknown
+        }
+    }
+    if core.is_newer(running, r.tag) { .Newer(move r) } else { .Current }
+}
+
+/// Where a release's page may be. Nothing else is ever opened in the browser.
+const RELEASES: str = "https://github.com/wolfthefallen/EVEDashboard/releases/"
+
+fn read_release(body: [u8]) -> Release fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    Release { tag: c.field("tag_name")?.as_str()?, url: c.field("html_url")?.as_str()? }
+}

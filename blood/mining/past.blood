@@ -1,0 +1,42 @@
+/// Reading finished gamelogs again, for sessions of the past.
+namespace mining
+
+/// The gamelogs in `folder` and below it that can hold lines from inside `window`, by pilot and then by
+/// time. A pilot's log ends at the latest when their next one begins.
+pub fn past_logs(folder: str, window: core.Span) -> Vec<LogFile> needs { std.sys.Fs, std.Log } {
+    let all = find_logs(folder, true)
+    all.sort_by { a, b => if a.pilot == b.pilot { a.started.cmp(b.started) } else { a.pilot.cmp(b.pilot) } }
+    let out: Vec<LogFile> = []
+    for i in 0..all.len() {
+        if all[i].started > window.stop { continue }
+        if i + 1 < all.len() && all[i + 1].pilot == all[i].pilot && all[i + 1].started <= window.start { continue }
+        out.push(all[i].clone())
+    }
+    move out
+}
+
+/// Adds the mining lines of one gamelog that lie in `window`. One that cannot be read is a warning.
+pub fn read_past(log: LogFile, window: core.Span, mut ores: OreNames, mut out: Vec<core.MiningEvent>) needs { std.sys.Fs, std.Log } {
+    let found: Vec<core.MiningEvent> = []
+    let done = try read_log(log.path) { line => if read_line(line, log.pilot) is .Event(e) && window.covers(e.at) { found.push(e.clone()) } }
+    if done is .Err(e) { std.Log.warn("The gamelog ${log.path} could not be read: ${std.text.show(e.kind)}") }
+    for i in 0..found.len() { ores.name(mut found[i]) }
+    out.append_move(move found)
+}
+
+/// Every pilot's name from their newest gamelog among `logs`, which are in the order of `past_logs`.
+/// Somebody whose log does not say is known by their number.
+pub fn names_in(logs: [LogFile]) -> Map<i64, str> needs { std.sys.Fs, std.Log } {
+    let out: Map<i64, str> = Map.new()
+    for i in 0..logs.len() {
+        if i + 1 < logs.len() && logs[i + 1].pilot == logs[i].pilot { continue }
+        let name = listener(logs[i].path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.Log.warn("The gamelog ${logs[i].path} could not be read: ${std.text.show(kind)}")
+                .None
+            }
+        }
+        let _ = out.insert(logs[i].pilot, name ?? "${logs[i].pilot}")
+    }
+    move out
+}
